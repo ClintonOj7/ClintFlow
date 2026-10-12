@@ -132,6 +132,7 @@ async function generateContent() {
             badge.style.display = 'inline-block';
 
             addToHistory(prompt, data.content, contentType);
+            fetchDocumentHistory();
             launchConfetti();
         } else {
             outputText.style.color = '#ff5f57';
@@ -189,13 +190,51 @@ function typeWriter(html, element) {
     if (contentHistory.length > 5) {
         contentHistory.pop();
     }
-    renderHistory();
  }
 
- function renderHistory() {
+ // -------------------------------------------------------------------
+ // DB-BACKED DOCUMENT HISTORY (Phase 2C)
+ // -------------------------------------------------------------------
+
+ async function fetchDocumentHistory() {
+    const historyList = document.getElementById('history-list');
+    const guestMsg = document.getElementById('history-guest-msg');
+    if (!historyList) return;
+
+    // If user is authenticated, fetch from API
+    if (currentUser) {
+        if (guestMsg) guestMsg.style.display = 'none';
+        try {
+            const res = await fetch('/api/documents');
+            if (res.status === 401) {
+                // Session expired between render and fetch
+                renderLocalHistory();
+                return;
+            }
+            if (!res.ok) return;
+            const data = await res.json();
+            renderDocumentHistory(data.documents || []);
+        } catch (e) {
+            // Fallback to local in-memory history on network error
+            renderLocalHistory();
+        }
+    } else {
+        // Guest — show in-memory list (for current session) + login prompt
+        if (guestMsg) guestMsg.style.display = 'block';
+        renderLocalHistory();
+    }
+ }
+
+ function renderLocalHistory() {
     const historyList = document.getElementById('history-list');
     historyList.innerHTML = '';
-
+    if (contentHistory.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'history-empty';
+        empty.textContent = 'No generations yet in this session.';
+        historyList.appendChild(empty);
+        return;
+    }
     contentHistory.forEach((item) => {
         const div = document.createElement('div');
         div.className = 'history-item';
@@ -210,12 +249,137 @@ function typeWriter(html, element) {
 
         div.appendChild(topicEl);
         div.appendChild(metaEl);
-
         div.onclick = function() {
             document.getElementById('output-text').innerHTML = formatMarkdown(item.content);
         };
         historyList.appendChild(div);
-     });
+    });
+ }
+
+ function renderDocumentHistory(docs) {
+    const historyList = document.getElementById('history-list');
+    historyList.innerHTML = '';
+
+    if (!docs || docs.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'history-empty';
+        empty.textContent = 'No saved generations yet. Generate something!';
+        historyList.appendChild(empty);
+        return;
+    }
+
+    docs.forEach((doc) => {
+        const div = document.createElement('div');
+        div.className = 'history-item';
+        div.dataset.docId = doc.id;
+
+        const topicEl = document.createElement('div');
+        topicEl.className = 'history-topic';
+        topicEl.textContent = doc.title;
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'history-meta';
+        const dateStr = doc.created_at ? new Date(doc.created_at + 'Z').toLocaleDateString() : '';
+        metaEl.textContent = dateStr;
+
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'history-item-actions';
+
+        const loadBtn = document.createElement('button');
+        loadBtn.className = 'history-load-btn';
+        loadBtn.textContent = 'Load';
+        loadBtn.title = 'Load this document into the editor';
+        loadBtn.addEventListener('click', function(e) {
+            e.stopPropagation();
+            loadDocument(doc.id);
+        });
+
+        const deleteBtn = document.createElement('button');
+        deleteBtn.className = 'history-delete-btn';
+        deleteBtn.textContent = '🗑';
+        deleteBtn.title = 'Delete this document';
+        deleteBtn.addEventListener('click', function(e) {
+            e.stopPropagation();
+            deleteDocument(doc.id, div);
+        });
+
+        actionsEl.appendChild(loadBtn);
+        actionsEl.appendChild(deleteBtn);
+
+        div.appendChild(topicEl);
+        div.appendChild(metaEl);
+        div.appendChild(actionsEl);
+
+        div.addEventListener('click', function() {
+            loadDocument(doc.id);
+        });
+
+        historyList.appendChild(div);
+    });
+ }
+
+ async function loadDocument(docId) {
+    try {
+        const res = await fetch(`/api/documents/${docId}`);
+        if (res.status === 401) {
+            return;
+        }
+        if (res.status === 404) {
+            return;
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        const doc = data.document;
+        if (doc && doc.content) {
+            const outputText = document.getElementById('output-text');
+            if (outputText) outputText.innerHTML = formatMarkdown(doc.content);
+            const drawer = document.getElementById('studio-drawer');
+            if (drawer) {
+                drawer.style.display = 'block';
+                drawer.scrollIntoView({ behavior: 'smooth' });
+            }
+            // Highlight active row
+            document.querySelectorAll('.history-item').forEach(el => el.classList.remove('history-item-active'));
+            const row = document.querySelector(`.history-item[data-doc-id="${docId}"]`);
+            if (row) row.classList.add('history-item-active');
+        }
+    } catch (e) {
+        console.error('Failed to load document:', e);
+    }
+ }
+
+ async function deleteDocument(docId, rowEl) {
+    try {
+        const res = await fetch(`/api/documents/${docId}`, { method: 'DELETE' });
+        if (res.status === 401) {
+            return;
+        }
+        if (res.ok) {
+            // Animate out and remove row
+            if (rowEl) {
+                rowEl.style.transition = 'opacity 0.25s';
+                rowEl.style.opacity = '0';
+                setTimeout(() => {
+                    rowEl.remove();
+                    // If list is now empty, show empty state
+                    const historyList = document.getElementById('history-list');
+                    if (historyList && historyList.children.length === 0) {
+                        const empty = document.createElement('p');
+                        empty.className = 'history-empty';
+                        empty.textContent = 'No saved generations yet. Generate something!';
+                        historyList.appendChild(empty);
+                    }
+                }, 260);
+            }
+        }
+    } catch (e) {
+        console.error('Failed to delete document:', e);
+    }
+ }
+
+ // Legacy renderHistory retained for compatibility with any caller that remains
+ function renderHistory() {
+    fetchDocumentHistory();
  }
 
  function exportContent() {
@@ -249,20 +413,24 @@ function typeWriter(html, element) {
     recognition.interimResults = false;
 
     const micBtn = document.getElementById('mic-btn');
-    const textarea = document.getElementById('user-prompt');
+    const textarea = (document.activeElement && document.activeElement.tagName === 'TEXTAREA')
+        ? document.activeElement
+        : (document.getElementById('composer-input') || document.getElementById('user-prompt'));
 
     recognition.onstart = function() {
-        micBtn.classList.add('listening');
+        if (micBtn) micBtn.classList.add('listening');
     };
 
     recognition.onresult = function(event) {
         const transcript = event.results[0][0].transcript;
-        textarea.value = transcript;
-        textarea.dispatchEvent(new Event('input'));
+        if (textarea) {
+            textarea.value = transcript;
+            textarea.dispatchEvent(new Event('input'));
+        }
     };
 
     recognition.onend = function() {
-        micBtn.classList.remove('listening');
+        if (micBtn) micBtn.classList.remove('listening');
     };
 
     recognition.start();
@@ -296,3 +464,804 @@ function launchConfetti() {
         setTimeout(() => confetti.remove(), 1500);
     }
 }
+
+// -------------------------------------------------------------------
+// AUTHENTICATION CLIENT LOGIC (PHASE 2B)
+// -------------------------------------------------------------------
+let currentAuthMode = 'login';
+let currentUser = null;
+
+function openAuthModal(mode) {
+    currentAuthMode = mode || 'login';
+    switchAuthTab(currentAuthMode);
+    document.getElementById('auth-modal').style.display = 'flex';
+    document.getElementById('auth-error').style.display = 'none';
+    document.getElementById('auth-success').style.display = 'none';
+    document.getElementById('auth-email').focus();
+}
+
+function closeAuthModal() {
+    document.getElementById('auth-modal').style.display = 'none';
+    document.getElementById('auth-error').style.display = 'none';
+    document.getElementById('auth-success').style.display = 'none';
+    document.getElementById('auth-form').reset();
+}
+
+function switchAuthTab(mode) {
+    currentAuthMode = mode;
+    const loginTab = document.getElementById('tab-login');
+    const signupTab = document.getElementById('tab-signup');
+    const submitBtn = document.getElementById('auth-submit-btn');
+    const errorMsg = document.getElementById('auth-error');
+    const successMsg = document.getElementById('auth-success');
+
+    errorMsg.style.display = 'none';
+    successMsg.style.display = 'none';
+
+    if (mode === 'signup') {
+        signupTab.classList.add('active');
+        loginTab.classList.remove('active');
+        submitBtn.textContent = 'Create Account';
+    } else {
+        loginTab.classList.add('active');
+        signupTab.classList.remove('active');
+        submitBtn.textContent = 'Log In';
+    }
+}
+
+async function handleAuthSubmit(event) {
+    event.preventDefault();
+    const email = document.getElementById('auth-email').value.trim();
+    const password = document.getElementById('auth-password').value;
+    const errorMsg = document.getElementById('auth-error');
+    const successMsg = document.getElementById('auth-success');
+    const submitBtn = document.getElementById('auth-submit-btn');
+
+    errorMsg.style.display = 'none';
+    successMsg.style.display = 'none';
+
+    if (!email || !password) {
+        errorMsg.textContent = 'Please fill in all fields.';
+        errorMsg.style.display = 'block';
+        return;
+    }
+
+    const endpoint = currentAuthMode === 'signup' ? '/api/auth/signup' : '/api/auth/login';
+    submitBtn.disabled = true;
+    submitBtn.textContent = currentAuthMode === 'signup' ? 'Creating...' : 'Logging in...';
+
+    try {
+        const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: email, password: password })
+        });
+
+        const data = await response.json();
+
+        if (response.ok) {
+            currentUser = data.user;
+            successMsg.textContent = data.message || 'Success!';
+            successMsg.style.display = 'block';
+            updateNavAuthUI(currentUser);
+            updateWorkspaceAuthUI(currentUser);
+            fetchDocumentHistory();
+            fetchConversations();
+            setTimeout(() => {
+                closeAuthModal();
+            }, 700);
+        } else {
+            errorMsg.textContent = data.error || 'Authentication failed.';
+            errorMsg.style.display = 'block';
+        }
+    } catch (err) {
+        errorMsg.textContent = 'Network error. Please try again.';
+        errorMsg.style.display = 'block';
+    } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = currentAuthMode === 'signup' ? 'Create Account' : 'Log In';
+    }
+}
+
+async function handleLogout() {
+    try {
+        await fetch('/api/auth/logout', { method: 'POST' });
+    } catch (err) {
+        console.error('Logout error:', err);
+    }
+    currentUser = null;
+    currentConversationId = null;
+    currentConversations = [];
+    updateNavAuthUI(null);
+    updateWorkspaceAuthUI(null);
+    fetchDocumentHistory();
+    renderConversationList([]);
+    renderEmptyChatState();
+}
+
+async function checkAuthState() {
+    try {
+        const response = await fetch('/api/auth/me');
+        if (response.ok) {
+            const data = await response.json();
+            if (data.authenticated && data.user) {
+                currentUser = data.user;
+                updateNavAuthUI(currentUser);
+                updateWorkspaceAuthUI(currentUser);
+                fetchDocumentHistory();
+                fetchConversations();
+                return;
+            }
+        }
+    } catch (err) {
+        console.warn('Could not check auth status:', err);
+    }
+    currentUser = null;
+    currentConversationId = null;
+    currentConversations = [];
+    updateNavAuthUI(null);
+    updateWorkspaceAuthUI(null);
+    fetchDocumentHistory();
+    renderConversationList([]);
+    renderEmptyChatState();
+}
+
+function updateNavAuthUI(user) {
+    const container = document.getElementById('auth-nav-container');
+    if (!container) return;
+
+    if (user) {
+        container.innerHTML = `
+            <span class="user-badge" title="${escapeHtml(user.email)}">👤 ${escapeHtml(user.email)}</span>
+            <button class="btn-outline auth-btn" onclick="handleLogout()" type="button">Log Out</button>
+        `;
+    } else {
+        container.innerHTML = `
+            <button id="nav-login-btn" class="btn-outline auth-btn" onclick="openAuthModal('login')" type="button">Log In</button>
+            <button id="nav-signup-btn" class="btn-primary auth-btn" onclick="openAuthModal('signup')" type="button">Get Started</button>
+        `;
+    }
+}
+
+// -------------------------------------------------------------------
+// CONVERSATIONAL WORKSPACE CLIENT LOGIC (PHASE 3C)
+// -------------------------------------------------------------------
+
+let currentConversationId = null;
+let currentConversations = [];
+let isProcessingMessage = false;
+let activeSidebarTab = 'chats';
+
+function updateWorkspaceAuthUI(user) {
+    const chatsGuestMsg = document.getElementById('chats-guest-msg');
+    const docsGuestMsg = document.getElementById('history-guest-msg');
+    if (chatsGuestMsg) {
+        chatsGuestMsg.style.display = user ? 'none' : 'block';
+    }
+    if (docsGuestMsg) {
+        docsGuestMsg.style.display = user ? 'none' : 'block';
+    }
+}
+
+function switchSidebarTab(tab) {
+    activeSidebarTab = tab;
+    const tabChats = document.getElementById('tab-btn-chats');
+    const tabDocs = document.getElementById('tab-btn-docs');
+    const panelChats = document.getElementById('sidebar-chats-panel');
+    const panelDocs = document.getElementById('sidebar-docs-panel');
+
+    if (tab === 'docs') {
+        if (tabChats) {
+            tabChats.classList.remove('active');
+            tabChats.setAttribute('aria-selected', 'false');
+        }
+        if (tabDocs) {
+            tabDocs.classList.add('active');
+            tabDocs.setAttribute('aria-selected', 'true');
+        }
+        if (panelChats) panelChats.style.display = 'none';
+        if (panelDocs) panelDocs.style.display = 'flex';
+        fetchDocumentHistory();
+    } else {
+        if (tabDocs) {
+            tabDocs.classList.remove('active');
+            tabDocs.setAttribute('aria-selected', 'false');
+        }
+        if (tabChats) {
+            tabChats.classList.add('active');
+            tabChats.setAttribute('aria-selected', 'true');
+        }
+        if (panelDocs) panelDocs.style.display = 'none';
+        if (panelChats) panelChats.style.display = 'flex';
+        if (currentUser) {
+            fetchConversations();
+        }
+    }
+}
+
+function toggleMobileSidebar(open) {
+    const sidebar = document.getElementById('workspace-sidebar');
+    if (!sidebar) return;
+    if (open === undefined) {
+        sidebar.classList.toggle('mobile-open');
+    } else if (open) {
+        sidebar.classList.add('mobile-open');
+    } else {
+        sidebar.classList.remove('mobile-open');
+    }
+}
+
+function toggleStudioDrawer(forceState) {
+    const drawer = document.getElementById('studio-drawer');
+    if (!drawer) return;
+    if (forceState === true) {
+        drawer.style.display = 'block';
+        drawer.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (forceState === false) {
+        drawer.style.display = 'none';
+    } else {
+        const isHidden = drawer.style.display === 'none' || !drawer.style.display;
+        drawer.style.display = isHidden ? 'block' : 'none';
+        if (isHidden) {
+            drawer.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+    }
+}
+
+function formatChatMessage(text) {
+    if (!text) return '';
+    let safe = escapeHtml(text);
+    // Code blocks ```code```
+    safe = safe.replace(/```([\s\S]*?)```/g, '<pre><code>$1</code></pre>');
+    // Inline code `code`
+    safe = safe.replace(/`([^`]+)`/g, '<code>$1</code>');
+    // Bold **text**
+    safe = safe.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+    // Italic *text*
+    safe = safe.replace(/\*([^\*]+)\*/g, '<em>$1</em>');
+    // Line breaks
+    safe = safe.replace(/\n/g, '<br>');
+    return safe;
+}
+
+async function fetchConversations() {
+    const listEl = document.getElementById('conversation-list');
+    if (!currentUser) {
+        updateWorkspaceAuthUI(null);
+        if (listEl) listEl.innerHTML = '';
+        renderEmptyChatState();
+        return;
+    }
+    updateWorkspaceAuthUI(currentUser);
+
+    try {
+        const res = await fetch('/api/conversations');
+        if (res.status === 401) {
+            currentUser = null;
+            updateNavAuthUI(null);
+            updateWorkspaceAuthUI(null);
+            if (listEl) listEl.innerHTML = '';
+            renderEmptyChatState();
+            return;
+        }
+        if (!res.ok) return;
+
+        const data = await res.json();
+        currentConversations = data.conversations || [];
+        renderConversationList(currentConversations);
+
+        if (!currentConversationId) {
+            renderEmptyChatState();
+        }
+    } catch (e) {
+        console.error('Failed to fetch conversations:', e);
+    }
+}
+
+function renderConversationList(conversations) {
+    const listEl = document.getElementById('conversation-list');
+    if (!listEl) return;
+    listEl.innerHTML = '';
+
+    if (!conversations || conversations.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'conversation-empty';
+        empty.innerHTML = '<span>💬</span><p>No conversations yet.<br>Start a new chat!</p>';
+        listEl.appendChild(empty);
+        return;
+    }
+
+    conversations.forEach(conv => {
+        const item = document.createElement('div');
+        item.className = 'conversation-item' + (conv.id === currentConversationId ? ' active' : '');
+        item.setAttribute('data-conv-id', conv.id);
+
+        const iconEl = document.createElement('span');
+        iconEl.className = 'conversation-item-icon';
+        iconEl.textContent = '💬';
+
+        const infoEl = document.createElement('div');
+        infoEl.className = 'conversation-item-info';
+
+        const titleEl = document.createElement('div');
+        titleEl.className = 'conversation-item-title';
+        titleEl.textContent = conv.title || 'New Chat';
+        titleEl.title = conv.title || 'New Chat';
+
+        const dateEl = document.createElement('div');
+        dateEl.className = 'conversation-item-date';
+        dateEl.textContent = formatTimestamp(conv.updated_at || conv.created_at);
+
+        infoEl.appendChild(titleEl);
+        infoEl.appendChild(dateEl);
+
+        const deleteBtn = document.createElement('button');
+        deleteBtn.className = 'conversation-delete-btn';
+        deleteBtn.innerHTML = '✕';
+        deleteBtn.title = 'Delete conversation';
+        deleteBtn.setAttribute('aria-label', 'Delete conversation');
+        deleteBtn.addEventListener('click', (e) => deleteConversation(e, conv.id));
+
+        item.appendChild(iconEl);
+        item.appendChild(infoEl);
+        item.appendChild(deleteBtn);
+
+        item.addEventListener('click', () => loadConversation(conv.id));
+
+        listEl.appendChild(item);
+    });
+}
+
+function formatTimestamp(isoStr) {
+    if (!isoStr) return '';
+    try {
+        const date = new Date(isoStr.endsWith('Z') ? isoStr : isoStr + 'Z');
+        const now = new Date();
+        const diffMs = now - date;
+        const diffMins = Math.floor(diffMs / (1000 * 60));
+        const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
+        const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+
+        if (diffMins < 1) return 'Just now';
+        if (diffMins < 60) return `${diffMins}m ago`;
+        if (diffHours < 24) return `${diffHours}h ago`;
+        if (diffDays < 7) return `${diffDays}d ago`;
+        return date.toLocaleDateString();
+    } catch {
+        return '';
+    }
+}
+
+function createNewConversation() {
+    currentConversationId = null;
+    const titleEl = document.getElementById('chat-title');
+    if (titleEl) titleEl.textContent = 'New Chat';
+
+    document.querySelectorAll('.conversation-item').forEach(el => el.classList.remove('active'));
+
+    renderEmptyChatState();
+
+    const input = document.getElementById('composer-input');
+    if (input) {
+        input.value = '';
+        input.style.height = 'auto';
+        input.focus();
+    }
+
+    toggleMobileSidebar(false);
+}
+
+async function loadConversation(id) {
+    if (isProcessingMessage) return;
+
+    currentConversationId = id;
+
+    document.querySelectorAll('.conversation-item').forEach(el => {
+        if (el.getAttribute('data-conv-id') == id) {
+            el.classList.add('active');
+        } else {
+            el.classList.remove('active');
+        }
+    });
+
+    const messagesEl = document.getElementById('chat-messages');
+    if (messagesEl) {
+        messagesEl.innerHTML = '<div class="chat-loading-state"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div>';
+    }
+
+    try {
+        const res = await fetch(`/api/conversations/${id}`);
+        if (res.status === 401) {
+            openAuthModal('login');
+            return;
+        }
+        if (res.status === 404) {
+            alert('Conversation not found or has been deleted.');
+            createNewConversation();
+            fetchConversations();
+            return;
+        }
+        if (!res.ok) throw new Error('Failed to load conversation');
+
+        const data = await res.json();
+        const titleEl = document.getElementById('chat-title');
+        if (titleEl) {
+            titleEl.textContent = data.conversation.title || 'New Chat';
+        }
+
+        renderMessages(data.messages || []);
+        toggleMobileSidebar(false);
+        focusComposer();
+    } catch (err) {
+        console.error('Failed to load conversation:', err);
+        if (messagesEl) {
+            messagesEl.innerHTML = '<div class="chat-error-state"><p>⚠️ Failed to load messages. Please try again.</p></div>';
+        }
+    }
+}
+
+function renderEmptyChatState() {
+    const messagesEl = document.getElementById('chat-messages');
+    if (!messagesEl) return;
+
+    messagesEl.innerHTML = `
+        <div class="chat-empty-state">
+            <div class="empty-state-icon">⚡</div>
+            <h2 class="empty-state-title">Welcome to ClintFlow AI Workspace</h2>
+            <p class="empty-state-subtitle">Your high-speed conversational assistant for copywriting, strategy, and ideation. Ask a question or try an example prompt below.</p>
+            <div class="suggestion-grid">
+                <button class="suggestion-card" type="button" onclick="usePromptSuggestion('Draft a high-converting launch announcement for our new AI SaaS product')">
+                    <span class="suggestion-icon">🚀</span>
+                    <span class="suggestion-text">Draft a launch announcement for a SaaS product</span>
+                </button>
+                <button class="suggestion-card" type="button" onclick="usePromptSuggestion('Write 5 compelling, click-worthy email subject lines for a 50% discount sale')">
+                    <span class="suggestion-icon">✉️</span>
+                    <span class="suggestion-text">Write 5 high-converting email subject lines</span>
+                </button>
+                <button class="suggestion-card" type="button" onclick="usePromptSuggestion('Critique this value proposition: Ultra-fast AI copy generator for solo founders')">
+                    <span class="suggestion-icon">🔍</span>
+                    <span class="suggestion-text">Critique my value proposition: Fast AI copy</span>
+                </button>
+                <button class="suggestion-card" type="button" onclick="usePromptSuggestion('Outline a 4-week content marketing roadmap for developer tools')">
+                    <span class="suggestion-icon">📅</span>
+                    <span class="suggestion-text">Outline a 4-week content marketing roadmap</span>
+                </button>
+            </div>
+        </div>
+    `;
+    const titleEl = document.getElementById('chat-title');
+    if (titleEl && !currentConversationId) {
+        titleEl.textContent = 'New Chat';
+    }
+}
+
+function usePromptSuggestion(text) {
+    const input = document.getElementById('composer-input');
+    if (input) {
+        input.value = text;
+        autoGrowComposer(input);
+        input.focus();
+    }
+}
+
+function renderMessages(messages) {
+    const messagesEl = document.getElementById('chat-messages');
+    if (!messagesEl) return;
+    messagesEl.innerHTML = '';
+
+    if (!messages || messages.length === 0) {
+        renderEmptyChatState();
+        return;
+    }
+
+    messages.forEach(msg => {
+        appendMessageElement(msg.role, msg.content, msg.created_at);
+    });
+
+    scrollChatToBottom();
+}
+
+function appendMessageElement(role, content, timestamp) {
+    const messagesEl = document.getElementById('chat-messages');
+    if (!messagesEl) return;
+
+    if (messagesEl.querySelector('.chat-empty-state')) {
+        messagesEl.innerHTML = '';
+    }
+
+    const turn = document.createElement('div');
+    turn.className = `chat-turn chat-turn-${role}`;
+
+    const avatar = document.createElement('div');
+    avatar.className = 'chat-avatar';
+    avatar.textContent = role === 'user' ? '👤' : '⚡';
+
+    const bubbleWrapper = document.createElement('div');
+    bubbleWrapper.className = 'chat-bubble-wrap';
+
+    const header = document.createElement('div');
+    header.className = 'chat-turn-header';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'chat-author-name';
+    nameEl.textContent = role === 'user' ? (currentUser ? currentUser.email.split('@')[0] : 'You') : 'ClintFlow AI';
+    header.appendChild(nameEl);
+
+    if (timestamp) {
+        const timeEl = document.createElement('span');
+        timeEl.className = 'chat-turn-time';
+        timeEl.textContent = formatTimestamp(timestamp);
+        header.appendChild(timeEl);
+    }
+
+    const bubble = document.createElement('div');
+    bubble.className = 'chat-bubble';
+
+    if (role === 'user') {
+        bubble.textContent = content;
+    } else {
+        bubble.innerHTML = formatChatMessage(content);
+    }
+
+    bubbleWrapper.appendChild(header);
+    bubbleWrapper.appendChild(bubble);
+
+    if (role === 'assistant') {
+        const actions = document.createElement('div');
+        actions.className = 'chat-message-actions';
+        const copyBtn = document.createElement('button');
+        copyBtn.className = 'btn-message-action';
+        copyBtn.innerHTML = '📋 Copy';
+        copyBtn.type = 'button';
+        copyBtn.title = 'Copy message to clipboard';
+        copyBtn.onclick = function() { copyMessageText(this, content); };
+        actions.appendChild(copyBtn);
+        bubbleWrapper.appendChild(actions);
+    }
+
+    turn.appendChild(avatar);
+    turn.appendChild(bubbleWrapper);
+    messagesEl.appendChild(turn);
+}
+
+function appendTypingIndicator() {
+    const messagesEl = document.getElementById('chat-messages');
+    if (!messagesEl) return null;
+
+    const turn = document.createElement('div');
+    turn.className = 'chat-turn chat-turn-assistant typing-indicator-turn';
+    turn.id = 'typing-indicator';
+
+    const avatar = document.createElement('div');
+    avatar.className = 'chat-avatar';
+    avatar.textContent = '⚡';
+
+    const bubbleWrapper = document.createElement('div');
+    bubbleWrapper.className = 'chat-bubble-wrap';
+
+    const bubble = document.createElement('div');
+    bubble.className = 'chat-bubble typing-bubble';
+    bubble.innerHTML = '<span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span>';
+
+    bubbleWrapper.appendChild(bubble);
+    turn.appendChild(avatar);
+    turn.appendChild(bubbleWrapper);
+    messagesEl.appendChild(turn);
+
+    scrollChatToBottom();
+    return turn;
+}
+
+function removeTypingIndicator() {
+    const indicator = document.getElementById('typing-indicator');
+    if (indicator) indicator.remove();
+}
+
+function copyMessageText(btn, text) {
+    if (!text) return;
+    navigator.clipboard.writeText(text).then(() => {
+        const originalText = btn.innerHTML;
+        btn.innerHTML = '✓ Copied!';
+        btn.classList.add('copied');
+        setTimeout(() => {
+            btn.innerHTML = originalText;
+            btn.classList.remove('copied');
+        }, 2000);
+    }).catch(err => {
+        console.error('Could not copy message: ', err);
+    });
+}
+
+function scrollChatToBottom() {
+    const messagesEl = document.getElementById('chat-messages');
+    if (messagesEl) {
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+}
+
+function autoGrowComposer(textarea) {
+    if (!textarea) return;
+    textarea.style.height = 'auto';
+    const newHeight = Math.min(textarea.scrollHeight, 160);
+    textarea.style.height = newHeight + 'px';
+}
+
+function focusComposer() {
+    const input = document.getElementById('composer-input');
+    if (input) input.focus();
+}
+
+function handleComposerKeydown(event) {
+    if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        handleComposerSubmit(event);
+    }
+}
+
+async function handleComposerSubmit(event) {
+    if (event) event.preventDefault();
+    if (isProcessingMessage) return;
+
+    const input = document.getElementById('composer-input');
+    if (!input) return;
+    const text = input.value.trim();
+    if (!text) return;
+
+    if (!currentUser) {
+        openAuthModal('login');
+        const authErr = document.getElementById('auth-error');
+        if (authErr) {
+            authErr.textContent = 'Please log in or sign up to use the multi-turn conversational workspace.';
+            authErr.style.display = 'block';
+        }
+        return;
+    }
+
+    await sendConversationMessage(text);
+}
+
+async function sendConversationMessage(text) {
+    isProcessingMessage = true;
+    const input = document.getElementById('composer-input');
+    const sendBtn = document.getElementById('composer-send-btn');
+
+    if (input) {
+        input.value = '';
+        input.style.height = 'auto';
+    }
+    if (sendBtn) {
+        sendBtn.disabled = true;
+        sendBtn.classList.add('sending');
+    }
+
+    try {
+        if (!currentConversationId) {
+            const createRes = await fetch('/api/conversations', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ title: 'New Chat' })
+            });
+
+            if (createRes.status === 401) {
+                openAuthModal('login');
+                isProcessingMessage = false;
+                if (sendBtn) sendBtn.disabled = false;
+                return;
+            }
+            if (!createRes.ok) throw new Error('Failed to initialize conversation');
+
+            const createData = await createRes.json();
+            currentConversationId = createData.conversation.id;
+        }
+
+        appendMessageElement('user', text, new Date().toISOString());
+        scrollChatToBottom();
+
+        appendTypingIndicator();
+
+        const res = await fetch(`/api/conversations/${currentConversationId}/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content: text })
+        });
+
+        removeTypingIndicator();
+
+        if (res.status === 401) {
+            openAuthModal('login');
+            return;
+        }
+
+        if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error || 'Failed to get AI response');
+        }
+
+        const data = await res.json();
+
+        if (data.message && data.message.content) {
+            appendMessageElement('assistant', data.message.content, data.message.created_at || new Date().toISOString());
+        }
+
+        if (data.conversation && data.conversation.title) {
+            const titleEl = document.getElementById('chat-title');
+            if (titleEl) titleEl.textContent = data.conversation.title;
+        }
+
+        await fetchConversations();
+
+        document.querySelectorAll('.conversation-item').forEach(el => {
+            if (el.getAttribute('data-conv-id') == currentConversationId) {
+                el.classList.add('active');
+            }
+        });
+
+    } catch (err) {
+        console.error('Send message error:', err);
+        removeTypingIndicator();
+        appendMessageElement('assistant', `⚠️ Sorry, there was an issue processing your request: ${err.message}. Please try again.`);
+    } finally {
+        isProcessingMessage = false;
+        if (sendBtn) {
+            sendBtn.disabled = false;
+            sendBtn.classList.remove('sending');
+        }
+        scrollChatToBottom();
+        focusComposer();
+    }
+}
+
+async function deleteConversation(event, conversationId) {
+    if (event) event.stopPropagation();
+
+    if (!confirm('Are you sure you want to delete this conversation? This action cannot be undone.')) {
+        return;
+    }
+
+    try {
+        const res = await fetch(`/api/conversations/${conversationId}`, {
+            method: 'DELETE'
+        });
+
+        if (res.status === 401) {
+            openAuthModal('login');
+            return;
+        }
+
+        if (!res.ok) {
+            alert('Failed to delete conversation.');
+            return;
+        }
+
+        if (currentConversationId === conversationId) {
+            createNewConversation();
+        }
+
+        await fetchConversations();
+    } catch (err) {
+        console.error('Delete conversation error:', err);
+        alert('An error occurred while deleting the conversation.');
+    }
+}
+
+// -------------------------------------------------------------------
+// INITIALIZATION
+// -------------------------------------------------------------------
+
+window.addEventListener('DOMContentLoaded', () => {
+    checkAuthState();
+
+    const composerInput = document.getElementById('composer-input');
+    if (composerInput) {
+        composerInput.addEventListener('keydown', handleComposerKeydown);
+        composerInput.addEventListener('input', function() {
+            autoGrowComposer(this);
+            const counter = document.getElementById('char-counter');
+            if (counter) {
+                counter.textContent = this.value.length > 0 ? `${this.value.length} chars` : '';
+            }
+        });
+    }
+
+    renderEmptyChatState();
+});
+

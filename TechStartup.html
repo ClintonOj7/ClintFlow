@@ -28,14 +28,17 @@
         <div class="logo">ClintFlow</div>
         <ul class="nav-links">
             <li><a href="#home">Home</a></li>
+            <li><a href="#workspace">AI Chat</a></li>
             <li><a href="#features">Features</a></li>
             <li><a href="#pricing">Pricing</a></li>
             <li><a href="#faq">FAQ</a></li>
         </ul>
         <div class="nav-cta">
-            <button id="theme-toggle" onclick="toggleTheme()">🌙</button>
-            <a href="#" class="btn-online">Log In</a>
-            <a href="#" class="btn-primary">Get Started</a>
+            <button id="theme-toggle" onclick="toggleTheme()" type="button">🌙</button>
+            <div id="auth-nav-container" class="auth-nav-container">
+                <button id="nav-login-btn" class="btn-outline auth-btn" onclick="openAuthModal('login')" type="button">Log In</button>
+                <button id="nav-signup-btn" class="btn-primary auth-btn" onclick="openAuthModal('signup')" type="button">Get Started</button>
+            </div>
         </div>
       </nav>
     </header>
@@ -47,8 +50,8 @@
         <h1>Write Better Content <span class="gradient-text">10x Faster</span> With AI</h1>
         <p>ClintFlow helps writers, marketers and businesses create high quality content in seconds. No more staring at blank pages.</p>
         <div class="hero-buttons">
-            <a href="#" class="btn-primary">Start Writing Free</a>
-            <a href="#" class="btn-outline">Watch Demo →</a>
+            <a href="#workspace" class="btn-primary">Start Writing Free</a>
+            <a href="#workspace" class="btn-outline">Try AI Chat →</a>
         </div>
         <p class="hero-note">No credit card required • Free forever plan • Cancel anytime</p>
     </div>
@@ -85,60 +88,178 @@
 </section>
 
 <!--AI DEMO SECTION-->
-<section class="demo-section">
-   <div class="demo-container">
-       <div class="section-badge">⚡ Try It LIve</div>
-       <h2>Try ClintFlow <span class="gradient-text">Right Now</span></h2>
-       <p>Type a topic and watch our AI generate professional content in seconds</p>
+<!-- CONVERSATIONAL AI WORKSPACE SECTION -->
+<section id="workspace" class="workspace-section demo-section">
+   <div class="workspace-container demo-container">
+       <div class="section-badge">⚡ Conversational AI Workspace</div>
+       <h2>Chat & Create with <span class="gradient-text">ClintFlow AI</span></h2>
+       <p>Multi-turn discussions, content creation, and document drafting powered by advanced intelligence</p>
 
+       <div class="workspace-app" id="workspace-app">
+          <!-- MOBILE SIDEBAR OVERLAY -->
+          <div id="sidebar-overlay" class="sidebar-overlay" onclick="toggleMobileSidebar(false)"></div>
 
-       <div class="demo-box">
-          <div class="demo-input-area">
-            <div class="select-row">
-               <select id="content-type">
-                  <option value="blog">Blog Post</option>
-                  <option value="email">Email Copy</option>
-                  <option value="social">Social Media Post</option>
-                  <option value="ad">Advertisement Copy</option>
-                  <option value="linkedin">LinkedIn Post</option>
-                  <option value="youtube">Youtube Script</option>
-                  <option value="product">Product Description</option>
-                  <option value="press">Press Release</option>
-                  <option value="caption">Instagram Caption</option>
-                  <option value="headline">Catchy Headlines</option>
-               </select>
+          <!-- WORKSPACE SIDEBAR -->
+          <aside id="workspace-sidebar" class="workspace-sidebar" aria-label="Conversation and document sidebar">
+             <div class="sidebar-header">
+                <div class="sidebar-brand">
+                   <span class="sidebar-badge-icon">⚡</span>
+                   <span class="sidebar-brand-name">ClintFlow</span>
+                </div>
+                <button class="sidebar-close-btn" onclick="toggleMobileSidebar(false)" type="button" aria-label="Close sidebar">&times;</button>
+             </div>
 
-               <select id="tone-type">
-                  <option value="professional">Professional Tone</option>
-                  <option value="casual">Casual Tone</option>
-                  <option value="funny">Funny Tone</option>
-                  <option value="formal">Formal Tone</option>
-                  <option value="persuasive">Persuasive Tone</option>
-               </select>
+             <div class="sidebar-actions">
+                <button id="new-chat-btn" class="btn-primary new-chat-btn" onclick="createNewConversation()" type="button">
+                   <span>＋</span> New Chat
+                </button>
+             </div>
 
-               <select id="length-type">
-                   <option value="short">Short (-100 words)</option>
-                   <option value="medium">Medium (-300 words)</option>
-                   <option value="long">Long (-600 words)</option>
-              </select>
+             <!-- SIDEBAR TABS: CHATS vs DOCUMENTS -->
+             <div class="sidebar-tabs" role="tablist">
+                <button id="tab-btn-chats" class="sidebar-tab active" onclick="switchSidebarTab('chats')" type="button" role="tab" aria-selected="true">
+                   💬 Chats
+                </button>
+                <button id="tab-btn-docs" class="sidebar-tab" onclick="switchSidebarTab('docs')" type="button" role="tab" aria-selected="false">
+                   📄 Documents
+                </button>
+             </div>
 
-              <select id="language-type">
-                  <option value="English">English</option>
-                  <option value="Spanish">Spanish</option>
-                  <option value="French">French</option>
-                  <option value="German">German</option>
-                  <option value="Portuguese">Portuguese</option>
-                  <option value="Yoruba">Yoruba</option>
-                  <option value="Igbo">Igbo</option>
-                  <option value="Hausa">Hausa</option>
-             </select>
+             <!-- CHATS TAB PANEL -->
+             <div id="sidebar-chats-panel" class="sidebar-panel active" role="tabpanel">
+                <div id="conversation-list" class="conversation-list">
+                   <!-- Populated dynamically with conversations -->
+                </div>
+                <div id="chats-guest-msg" class="sidebar-guest-msg" style="display:none;">
+                   <span>💡 <a href="#" onclick="openAuthModal('signup'); return false;" class="history-login-link">Sign up</a> or <a href="#" onclick="openAuthModal('login'); return false;" class="history-login-link">log in</a> to save chats across devices.</span>
+                </div>
+             </div>
+
+             <!-- DOCUMENTS TAB PANEL (Preserving Phase 2C) -->
+             <div id="sidebar-docs-panel" class="sidebar-panel" style="display:none;" role="tabpanel">
+                <div class="sidebar-panel-header">
+                   <span>Saved Generations</span>
+                   <button class="btn-studio-toggle" onclick="toggleStudioDrawer(true)" type="button" title="Open Document Studio">⚙️ Studio</button>
+                </div>
+                <div id="history-guest-msg" class="history-guest-msg" style="display:none;">
+                   <span>💡 <a href="#" onclick="openAuthModal('signup'); return false;" class="history-login-link">Sign up</a> or <a href="#" onclick="openAuthModal('login'); return false;" class="history-login-link">log in</a> to save your generations across sessions.</span>
+                </div>
+                <div id="history-list" class="history-list"></div>
+             </div>
+
+             <div class="sidebar-footer">
+                <button id="studio-drawer-btn" class="sidebar-tool-btn" onclick="toggleStudioDrawer()" type="button">
+                   🛠️ <span>Quick Document Studio</span>
+                </button>
+             </div>
+          </aside>
+
+          <!-- CHAT MAIN WORKSPACE -->
+          <div class="chat-main">
+             <!-- CHAT HEADER -->
+             <div class="chat-header">
+                <div class="chat-header-left">
+                   <button id="sidebar-toggle-btn" class="sidebar-toggle-btn" onclick="toggleMobileSidebar(true)" type="button" aria-label="Open sidebar" title="Open conversations sidebar">
+                      ☰
+                   </button>
+                   <div class="chat-title-wrap">
+                      <h3 id="chat-title" class="chat-title">New Chat</h3>
+                      <span class="chat-model-indicator">⚡ ClintFlow AI • Multi-turn</span>
+                   </div>
+                </div>
+                <div class="chat-header-right">
+                   <button id="header-new-chat-btn" class="btn-outline chat-header-action" onclick="createNewConversation()" type="button" title="Start a fresh conversation">
+                      ＋ New Chat
+                   </button>
+                </div>
+             </div>
+
+             <!-- CHAT MESSAGE STREAM -->
+             <div id="chat-messages" class="chat-messages" role="log" aria-live="polite">
+                <!-- Chat turns or Empty State rendered here -->
+             </div>
+
+             <!-- COMPOSER AT BOTTOM -->
+             <div class="chat-composer-wrap">
+                <form id="chat-form" class="chat-composer" onsubmit="handleComposerSubmit(event)">
+                   <textarea
+                      id="composer-input"
+                      class="composer-textarea"
+                      placeholder="Message ClintFlow... (Enter to send, Shift+Enter for new line)"
+                      rows="1"
+                      required
+                      aria-label="Chat input message"
+                   ></textarea>
+                   <div class="composer-actions">
+                      <button id="mic-btn" class="composer-mic-btn" onclick="startVoiceInput()" type="button" title="Voice Input" aria-label="Voice input">🎤</button>
+                      <button id="composer-send-btn" class="composer-send-btn" type="submit" title="Send message" aria-label="Send message">
+                         <span class="send-icon">➤</span>
+                      </button>
+                   </div>
+                </form>
+                <div class="composer-caption">
+                   <span>Press <strong>Enter</strong> to send • <strong>Shift + Enter</strong> for newline</span>
+                   <span id="char-counter" class="char-counter"></span>
+                </div>
+             </div>
           </div>
+       </div>
 
-          <div class="textarea-wrapper">
-              <textarea id="user-prompt" placeholder="Enter your topic here... e.g. 'Benefits of morning exercise'"></textarea>
-              <div class="char-warning" id="char-warning" style="display:none">⚠️ Long Topics may produce less focused results.</div>
-              <button id="mic-btn" onclick="startVoiceInput()" type="button">🎤</button>
+       <!-- PRESERVED SINGLE-TURN DOCUMENT STUDIO (COLLAPSIBLE / DRAWER) -->
+       <div id="studio-drawer" class="studio-drawer" style="display:none;">
+          <div class="studio-header">
+             <div class="studio-title-area">
+                <h3>🛠️ Single-Turn Document Studio</h3>
+                <p>Generate standalone articles, emails, or marketing copy with parameter tuning</p>
+             </div>
+             <button class="studio-close-btn" onclick="toggleStudioDrawer(false)" type="button" aria-label="Close Studio">&times;</button>
           </div>
+          <div class="demo-box">
+             <div class="demo-input-area">
+                <div class="select-row">
+                   <select id="content-type">
+                      <option value="blog">Blog Post</option>
+                      <option value="email">Email Copy</option>
+                      <option value="social">Social Media Post</option>
+                      <option value="ad">Advertisement Copy</option>
+                      <option value="linkedin">LinkedIn Post</option>
+                      <option value="youtube">Youtube Script</option>
+                      <option value="product">Product Description</option>
+                      <option value="press">Press Release</option>
+                      <option value="caption">Instagram Caption</option>
+                      <option value="headline">Catchy Headlines</option>
+                   </select>
+
+                   <select id="tone-type">
+                      <option value="professional">Professional Tone</option>
+                      <option value="casual">Casual Tone</option>
+                      <option value="funny">Funny Tone</option>
+                      <option value="formal">Formal Tone</option>
+                      <option value="persuasive">Persuasive Tone</option>
+                   </select>
+
+                   <select id="length-type">
+                       <option value="short">Short (-100 words)</option>
+                       <option value="medium">Medium (-300 words)</option>
+                       <option value="long">Long (-600 words)</option>
+                  </select>
+
+                  <select id="language-type">
+                      <option value="English">English</option>
+                      <option value="Spanish">Spanish</option>
+                      <option value="French">French</option>
+                      <option value="German">German</option>
+                      <option value="Portuguese">Portuguese</option>
+                      <option value="Yoruba">Yoruba</option>
+                      <option value="Igbo">Igbo</option>
+                      <option value="Hausa">Hausa</option>
+                 </select>
+              </div>
+
+              <div class="textarea-wrapper">
+                  <textarea id="user-prompt" placeholder="Enter your topic here... e.g. 'Benefits of morning exercise'"></textarea>
+                  <div class="char-warning" id="char-warning" style="display:none">⚠️ Long Topics may produce less focused results.</div>
+              </div>
 
               <div class="word-count" id="word-count">0 words</div>
 
@@ -147,31 +268,28 @@
                   <span>🎯 Optimize for SEO</span>
               </label>
 
-              <button id="generate-btn" onclick="generateContent()">✨ Generate content</button>
+              <button id="generate-btn" onclick="generateContent()" type="button">✨ Generate Document</button>
+             </div>
+
+             <div class="demo-output-area">
+                 <div class="output-header">
+                     <span>✨ AI OUTPUT</span>
+                     <span id="output-word-count"></span>
+                     <span id="originality-badge" class="originality-badge" style="display:none"></span>
+                     <button id="copy-btn" onclick="copyContent()" type="button" style="display:none">Copy</button>
+                     <button id="regenerate-btn" onclick="generateContent()" type="button" style="display:none">🔁 Regenerate</button>
+                     <button id="export-btn" onclick="exportContent()" type="button" style="display:none">🗒️ Export</button>
+                 </div>
+                 <div id="output-text" class="output-text">
+                     Your generated document will appear here...
+                 </div>
+             </div>
           </div>
+       </div>
 
-          <div class="demo-output-area">
-              <div class="output-header">
-                  <span>✨ AI OUTPUT</span>
-                  <span id="output-word-count"></span>
-                  <span id="originality-badge" class="originality-badge" style="display:none"></span>
-                  <button id="copy-btn" onclick="copyContent()" style="display:none">Copy</button>
-                  <button id="regenerate-btn" onclick="generateContent()" style="display:none">🔁 Regenerate</button>
-                  <button id="export-btn" onclick="exportContent()" style="display:none">🗒️ Export</button>
-              </div>
-              <div id="output-text" class="output-text">
-                  Your generated content will appear here...
-              </div>
-          </div>
-      </div>
-
-      <div class="history-section">
-             <h3>Recent Generations</h3>
-             <div id="history-list" class="history-list"></div>
-      </div>
-
-    </div>
+   </div>
 </section>
+
 
 
 <!-- FEATURES SECTION -->
@@ -411,6 +529,32 @@
               </div>
           </div>
       </footer>
-              <script src="script.js"></script>
+
+      <!-- AUTH MODAL -->
+      <div id="auth-modal" class="auth-modal" style="display: none;">
+          <div class="auth-modal-overlay" onclick="closeAuthModal()"></div>
+          <div class="auth-modal-box">
+              <button class="auth-modal-close" onclick="closeAuthModal()" type="button" aria-label="Close modal">&times;</button>
+              <div class="auth-tabs">
+                  <button id="tab-login" class="auth-tab active" onclick="switchAuthTab('login')" type="button">Log In</button>
+                  <button id="tab-signup" class="auth-tab" onclick="switchAuthTab('signup')" type="button">Sign Up</button>
+              </div>
+              <form id="auth-form" onsubmit="handleAuthSubmit(event)">
+                  <div class="auth-field">
+                      <label for="auth-email">Email</label>
+                      <input type="email" id="auth-email" placeholder="name@example.com" required autocomplete="email">
+                  </div>
+                  <div class="auth-field">
+                      <label for="auth-password">Password</label>
+                      <input type="password" id="auth-password" placeholder="At least 8 characters" required minlength="8" autocomplete="current-password">
+                  </div>
+                  <div id="auth-error" class="auth-error-msg" style="display: none;"></div>
+                  <div id="auth-success" class="auth-success-msg" style="display: none;"></div>
+                  <button type="submit" id="auth-submit-btn" class="btn-primary auth-submit-btn">Log In</button>
+              </form>
+          </div>
+      </div>
+
+      <script src="script.js"></script>
   </body>
 </html>
