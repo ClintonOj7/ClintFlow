@@ -230,6 +230,11 @@ class ClintFlowHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_auth_me()
             return
 
+        # Usage tracking endpoint (Phase 6A)
+        if clean_path == "/api/usage":
+            self.handle_get_usage()
+            return
+
         # Document history list
         if clean_path == "/api/documents":
             self.handle_list_documents()
@@ -360,6 +365,31 @@ class ClintFlowHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json_response(200, {"authenticated": True, "user": auth_user})
         else:
             self.send_json_response(200, {"authenticated": False})
+
+    def handle_get_usage(self):
+        """GET /api/usage — returns authenticated user's current UTC monthly usage and storage."""
+        user = self.get_authenticated_user()
+        if not user:
+            self.send_json_response(401, {"error": "Authentication required."})
+            return
+
+        try:
+            usage = db.get_user_monthly_usage(user["id"])
+            storage_bytes = db.get_user_storage_bytes(user["id"])
+        except Exception as exc:
+            print(f"[ERROR] Failed to retrieve usage data for user {user['id']}: {exc}", file=sys.stderr)
+            self.send_json_response(500, {"error": "Failed to retrieve usage data."})
+            return
+
+        self.send_json_response(200, {
+            "user_id": user["id"],
+            "period_start": usage["period_start"],
+            "period_end": usage["period_end"],
+            "total_words_used": usage["total_words_used"],
+            "words_by_action": usage["words_by_action"],
+            "web_searches_used": usage["web_searches_used"],
+            "storage_bytes": storage_bytes,
+        })
 
     def handle_signup(self):
         data = self.read_json_body()
@@ -724,6 +754,12 @@ class ClintFlowHandler(http.server.SimpleHTTPRequestHandler):
 
             raw_results = search_result.get("results", [])
             sources_to_save = raw_results  # persist validated list
+
+            # Phase 6A: Record successful web search in usage_records
+            try:
+                db.create_usage_record(action="web_search", amount=1, user_id=user["id"])
+            except Exception as db_err:
+                print(f"[WARN] Failed to record web search usage: {db_err}", file=sys.stderr)
 
             # Build XML-delimited search context (capped at ~4800 chars of snippets)
             snippet_budget = 4800

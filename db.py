@@ -171,10 +171,11 @@ def init_db(db_path=None):
     with get_db(db_path) as conn:
         conn.executescript(schema_sql)
 
-    # Run additive Phase 4B, Phase 5B, and Stage 5E migrations (idempotent — safe on existing databases)
+    # Run additive Phase 4B, Phase 5B, Stage 5E, and Phase 6A migrations (idempotent — safe on existing databases)
     migrate_messages_add_sources(db_path)
     migrate_phase5b_files(db_path)
     migrate_messages_add_document_sources(db_path)
+    migrate_phase6a_usage_indexes(db_path)
 
     return True
 
@@ -253,6 +254,18 @@ def migrate_phase5b_files(db_path=None):
         except sqlite3.OperationalError as exc:
             if "duplicate column name" not in str(exc).lower():
                 raise
+
+
+def migrate_phase6a_usage_indexes(db_path=None):
+    """
+    Phase 6A: Adds composite index on usage_records(user_id, created_at) for
+    efficient monthly usage aggregation. Idempotent and preserves existing records.
+    """
+    with get_db(db_path) as conn:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_records_user_created "
+            "ON usage_records(user_id, created_at);"
+        )
 
 
 
@@ -557,6 +570,86 @@ def get_user_usage_total(user_id: int = None, action: str = None, db_path=None) 
         cursor = conn.execute(query, tuple(params))
         row = cursor.fetchone()
         return row["total"] if row else 0
+
+
+def get_utc_month_boundaries(reference_time: datetime = None) -> tuple:
+    """
+    Returns UTC calendar month boundaries for the given reference_time (or now in UTC).
+    Returns: (start_sql, end_sql, start_iso, end_iso)
+    """
+    if reference_time is None:
+        dt = datetime.now(timezone.utc)
+    elif reference_time.tzinfo is None:
+        dt = reference_time.replace(tzinfo=timezone.utc)
+    else:
+        dt = reference_time.astimezone(timezone.utc)
+
+    period_start = dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    if period_start.month == 12:
+        period_end = period_start.replace(year=period_start.year + 1, month=1)
+    else:
+        period_end = period_start.replace(month=period_start.month + 1)
+
+    return (
+        period_start.strftime("%Y-%m-%d %H:%M:%S"),
+        period_end.strftime("%Y-%m-%d %H:%M:%S"),
+        period_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        period_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+
+
+def get_user_monthly_usage(user_id: int, reference_time: datetime = None, db_path=None) -> dict:
+    """
+    Aggregates an authenticated user's usage for the current UTC calendar month.
+    Returns total_words_used, words_by_action, web_searches_used, period_start, and period_end.
+    """
+    if user_id is None:
+        raise ValueError("user_id is required for monthly usage aggregation.")
+
+    start_sql, end_sql, start_iso, end_iso = get_utc_month_boundaries(reference_time)
+    query = """
+    SELECT action, COALESCE(SUM(amount), 0) AS total
+    FROM usage_records
+    WHERE user_id = ? AND created_at >= ? AND created_at < ?
+    GROUP BY action;
+    """
+    words_by_action = {}
+    total_words_used = 0
+    web_searches_used = 0
+
+    with get_db(db_path) as conn:
+        cursor = conn.execute(query, (user_id, start_sql, end_sql))
+        for row in cursor.fetchall():
+            action = row["action"]
+            total = int(row["total"] or 0)
+            if action == "web_search":
+                web_searches_used += total
+            else:
+                words_by_action[action] = total
+                total_words_used += total
+
+    return {
+        "period_start": start_iso,
+        "period_end": end_iso,
+        "total_words_used": total_words_used,
+        "words_by_action": words_by_action,
+        "web_searches_used": web_searches_used,
+    }
+
+
+def get_user_storage_bytes(user_id: int, db_path=None) -> int:
+    """
+    Calculates total uploaded conversation file storage in bytes for a specific user
+    by summing conversation_files.file_size.
+    """
+    if user_id is None:
+        raise ValueError("user_id is required for storage calculation.")
+
+    query = "SELECT COALESCE(SUM(file_size), 0) AS total_bytes FROM conversation_files WHERE user_id = ?;"
+    with get_db(db_path) as conn:
+        cursor = conn.execute(query, (user_id,))
+        row = cursor.fetchone()
+        return int(row["total_bytes"]) if row and row["total_bytes"] is not None else 0
 
 
 # -------------------------------------------------------------------
