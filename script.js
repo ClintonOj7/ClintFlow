@@ -118,7 +118,7 @@ async function generateContent() {
         const data = await response.json();
 
         if (response.ok && data.content) {
-            outputText.style.color = '#ffffff';
+            outputText.style.color = '';
             typeWriter(formatMarkdown(data.content), outputText);
             copyBtn.style.display = 'block';
             document.getElementById('regenerate-btn').style.display = 'inline-block';
@@ -577,6 +577,12 @@ async function handleLogout() {
     fetchDocumentHistory();
     renderConversationList([]);
     renderEmptyChatState();
+    activeAttachedFiles = [];
+    conversationFiles = [];
+    renderAttachmentTray();
+    updateFilesBadge();
+    toggleFilesDrawer(false);
+    renderDrawerFilesList();
 }
 
 async function checkAuthState() {
@@ -631,6 +637,35 @@ let currentConversationId = null;
 let currentConversations = [];
 let isProcessingMessage = false;
 let activeSidebarTab = 'chats';
+let isWebSearchEnabled = false;
+
+// Stage 5E: Document Attachment & Context Management State
+let activeAttachedFiles = []; // Files attached to the upcoming message turn
+let conversationFiles = [];   // All files belonging to currentConversationId
+let isUploadingFile = false;
+
+function toggleWebSearch(forceState) {
+    if (forceState !== undefined) {
+        isWebSearchEnabled = Boolean(forceState);
+    } else {
+        isWebSearchEnabled = !isWebSearchEnabled;
+    }
+    updateWebSearchToggleUI();
+}
+
+function updateWebSearchToggleUI() {
+    const toggleBtn = document.getElementById('web-search-toggle');
+    if (!toggleBtn) return;
+    toggleBtn.setAttribute('aria-checked', isWebSearchEnabled ? 'true' : 'false');
+    toggleBtn.title = isWebSearchEnabled
+        ? 'Web Search is ON (Click to disable)'
+        : 'Search the web with ClintFlow (Disabled)';
+    if (isWebSearchEnabled) {
+        toggleBtn.classList.add('active');
+    } else {
+        toggleBtn.classList.remove('active');
+    }
+}
 
 function updateWorkspaceAuthUI(user) {
     const chatsGuestMsg = document.getElementById('chats-guest-msg');
@@ -708,7 +743,26 @@ function toggleStudioDrawer(forceState) {
     }
 }
 
-function formatChatMessage(text) {
+function isSafeHttpUrl(urlString) {
+    if (!urlString || typeof urlString !== 'string') return false;
+    try {
+        const parsed = new URL(urlString);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+        return false;
+    }
+}
+
+function getDomainFromUrl(urlString) {
+    try {
+        const parsed = new URL(urlString);
+        return parsed.hostname.replace(/^www\./, '');
+    } catch {
+        return '';
+    }
+}
+
+function formatChatMessage(text, sources = null) {
     if (!text) return '';
     let safe = escapeHtml(text);
     // Code blocks ```code```
@@ -721,8 +775,100 @@ function formatChatMessage(text) {
     safe = safe.replace(/\*([^\*]+)\*/g, '<em>$1</em>');
     // Line breaks
     safe = safe.replace(/\n/g, '<br>');
+
+    // Numbered citations [1], [2], etc. connected to source cards when valid sources exist
+    if (Array.isArray(sources) && sources.length > 0) {
+        safe = safe.replace(/\[(\d+)\]/g, (match, num) => {
+            const idx = parseInt(num, 10);
+            if (idx >= 1 && idx <= sources.length) {
+                return `<button type="button" class="citation-ref-btn" data-source-num="${idx}" title="Jump to source [${idx}]" aria-label="Source ${idx}">[${idx}]</button>`;
+            }
+            return match;
+        });
+    }
+
     return safe;
 }
+
+function renderSourceCards(sources, msgId = null) {
+    if (!Array.isArray(sources) || sources.length === 0) return null;
+
+    const safeSources = [];
+    sources.forEach((src, index) => {
+        if (!src || typeof src !== 'object') return;
+        const rawUrl = String(src.url || '').trim();
+        if (!isSafeHttpUrl(rawUrl)) return;
+        safeSources.push({
+            num: index + 1,
+            title: String(src.title || '').trim() || getDomainFromUrl(rawUrl) || 'Web Source',
+            url: rawUrl,
+            domain: getDomainFromUrl(rawUrl),
+            snippet: String(src.snippet || '').trim()
+        });
+    });
+
+    if (safeSources.length === 0) return null;
+
+    const section = document.createElement('div');
+    section.className = 'chat-sources-section';
+
+    const header = document.createElement('div');
+    header.className = 'chat-sources-header';
+    header.innerHTML = `
+        <span class="sources-header-icon">🌐</span>
+        <span class="sources-header-title">Sources</span>
+        <span class="sources-badge">${safeSources.length}</span>
+    `;
+    section.appendChild(header);
+
+    const grid = document.createElement('div');
+    grid.className = 'chat-sources-grid';
+
+    safeSources.forEach(s => {
+        const card = document.createElement('a');
+        card.className = 'source-card';
+        card.href = s.url;
+        card.target = '_blank';
+        card.rel = 'noopener noreferrer';
+        card.setAttribute('data-source-num', s.num);
+        card.title = s.snippet ? `${s.title}\n\n${s.snippet}` : `${s.title}\n${s.url}`;
+        if (msgId) {
+            card.id = `source-${msgId}-${s.num}`;
+        }
+
+        const badge = document.createElement('span');
+        badge.className = 'source-card-badge';
+        badge.textContent = s.num;
+
+        const info = document.createElement('div');
+        info.className = 'source-card-info';
+
+        const title = document.createElement('div');
+        title.className = 'source-card-title';
+        title.textContent = s.title;
+
+        const domain = document.createElement('div');
+        domain.className = 'source-card-domain';
+        domain.textContent = s.domain;
+
+        info.appendChild(title);
+        info.appendChild(domain);
+
+        const ext = document.createElement('span');
+        ext.className = 'source-card-ext';
+        ext.textContent = '↗';
+
+        card.appendChild(badge);
+        card.appendChild(info);
+        card.appendChild(ext);
+
+        grid.appendChild(card);
+    });
+
+    section.appendChild(grid);
+    return section;
+}
+
 
 async function fetchConversations() {
     const listEl = document.getElementById('conversation-list');
@@ -841,6 +987,12 @@ function createNewConversation() {
 
     renderEmptyChatState();
 
+    activeAttachedFiles = [];
+    renderAttachmentTray();
+    conversationFiles = [];
+    updateFilesBadge();
+    renderDrawerFilesList();
+
     const input = document.getElementById('composer-input');
     if (input) {
         input.value = '';
@@ -888,6 +1040,13 @@ async function loadConversation(id) {
         if (titleEl) {
             titleEl.textContent = data.conversation.title || 'New Chat';
         }
+
+        activeAttachedFiles = [];
+        renderAttachmentTray();
+        conversationFiles = [];
+        updateFilesBadge();
+        renderDrawerFilesList();
+        await fetchConversationFiles(id);
 
         renderMessages(data.messages || []);
         toggleMobileSidebar(false);
@@ -955,13 +1114,22 @@ function renderMessages(messages) {
     }
 
     messages.forEach(msg => {
-        appendMessageElement(msg.role, msg.content, msg.created_at);
+        // appendMessageElement(msg.role, msg.content, msg.created_at, msg.sources, msg.id)
+        appendMessageElement(
+            msg.role,
+            msg.content,
+            msg.created_at,
+            msg.sources,
+            msg.id,
+            msg.document_sources || null,
+            msg.file_ids || null
+        );
     });
 
     scrollChatToBottom();
 }
 
-function appendMessageElement(role, content, timestamp) {
+function appendMessageElement(role, content, timestamp, sources = null, msgId = null, documentSources = null, fileIds = null) {
     const messagesEl = document.getElementById('chat-messages');
     if (!messagesEl) return;
 
@@ -993,19 +1161,73 @@ function appendMessageElement(role, content, timestamp) {
         header.appendChild(timeEl);
     }
 
+    // User turn attachment pills
+    if (role === 'user' && Array.isArray(fileIds) && fileIds.length > 0) {
+        const attachWrap = document.createElement('div');
+        attachWrap.className = 'user-turn-attachments';
+        fileIds.forEach(fid => {
+            const pill = document.createElement('span');
+            pill.className = 'turn-attachment-pill';
+            // Find filename in conversationFiles or activeAttachedFiles if loaded
+            const matched = conversationFiles.find(f => f.id === fid) || activeAttachedFiles.find(f => f.id === fid);
+            if (matched) {
+                const fname = matched.original_filename;
+                const ftype = matched.file_type || '';
+                pill.innerHTML = `📎 ${getFileIcon(ftype, fname)} ${escapeHtml(fname)}`;
+            } else {
+                pill.title = 'This file was removed from the conversation';
+                pill.innerHTML = `🗑️ ${escapeHtml(`Removed file #${fid}`)}`;
+            }
+            attachWrap.appendChild(pill);
+        });
+        bubbleWrapper.appendChild(attachWrap);
+    }
+
     const bubble = document.createElement('div');
     bubble.className = 'chat-bubble';
 
     if (role === 'user') {
         bubble.textContent = content;
     } else {
-        bubble.innerHTML = formatChatMessage(content);
+        bubble.innerHTML = formatChatMessage(content, sources);
     }
 
     bubbleWrapper.appendChild(header);
     bubbleWrapper.appendChild(bubble);
 
+    // If assistant message has web search sources, append source cards
+    if (role === 'assistant' && sources) {
+        const sourcesEl = renderSourceCards(sources, msgId);
+        if (sourcesEl) {
+            bubbleWrapper.appendChild(sourcesEl);
+        }
+    }
+
+    // If assistant message has document sources, append document source cards (Stage 5E)
+    if (role === 'assistant' && documentSources && documentSources.length > 0) {
+        const docSourcesEl = renderDocumentSourceCards(documentSources, msgId);
+        if (docSourcesEl) {
+            bubbleWrapper.appendChild(docSourcesEl);
+        }
+    }
+
     if (role === 'assistant') {
+        // Wire up inline citation button click handlers
+        bubbleWrapper.querySelectorAll('.citation-ref-btn').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                const num = btn.getAttribute('data-source-num');
+                const targetCard = bubbleWrapper.querySelector(`.source-card[data-source-num="${num}"]`);
+                if (targetCard) {
+                    targetCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    targetCard.classList.remove('source-card-highlight');
+                    void targetCard.offsetWidth; // trigger reflow
+                    targetCard.classList.add('source-card-highlight');
+                    setTimeout(() => targetCard.classList.remove('source-card-highlight'), 2000);
+                }
+            });
+        });
+
         const actions = document.createElement('div');
         actions.className = 'chat-message-actions';
         const copyBtn = document.createElement('button');
@@ -1021,11 +1243,16 @@ function appendMessageElement(role, content, timestamp) {
     turn.appendChild(avatar);
     turn.appendChild(bubbleWrapper);
     messagesEl.appendChild(turn);
+    return turn;
 }
 
-function appendTypingIndicator() {
+let webSearchStatusTimer = null;
+
+function appendTypingIndicator(statusText = null) {
     const messagesEl = document.getElementById('chat-messages');
     if (!messagesEl) return null;
+
+    removeTypingIndicator();
 
     const turn = document.createElement('div');
     turn.className = 'chat-turn chat-turn-assistant typing-indicator-turn';
@@ -1039,8 +1266,13 @@ function appendTypingIndicator() {
     bubbleWrapper.className = 'chat-bubble-wrap';
 
     const bubble = document.createElement('div');
-    bubble.className = 'chat-bubble typing-bubble';
-    bubble.innerHTML = '<span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span>';
+    bubble.className = 'chat-bubble typing-bubble' + (statusText ? ' with-status' : '');
+
+    let html = '<span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span>';
+    if (statusText) {
+        html += `<span class="typing-status-text" id="typing-status-text">${escapeHtml(statusText)}</span>`;
+    }
+    bubble.innerHTML = html;
 
     bubbleWrapper.appendChild(bubble);
     turn.appendChild(avatar);
@@ -1051,7 +1283,18 @@ function appendTypingIndicator() {
     return turn;
 }
 
+function updateTypingStatus(newStatus) {
+    const statusEl = document.getElementById('typing-status-text');
+    if (statusEl) {
+        statusEl.textContent = newStatus;
+    }
+}
+
 function removeTypingIndicator() {
+    if (webSearchStatusTimer) {
+        clearTimeout(webSearchStatusTimer);
+        webSearchStatusTimer = null;
+    }
     const indicator = document.getElementById('typing-indicator');
     if (indicator) indicator.remove();
 }
@@ -1124,6 +1367,26 @@ async function sendConversationMessage(text) {
     const input = document.getElementById('composer-input');
     const sendBtn = document.getElementById('composer-send-btn');
 
+    // Stage 5E: Check if any files are currently uploading
+    const uploadingFiles = activeAttachedFiles.filter(f => f.status === 'uploading');
+    if (uploadingFiles.length > 0) {
+        alert('Please wait for file upload to finish before sending.');
+        isProcessingMessage = false;
+        return;
+    }
+
+    // Stage 5E: Check if any attached files failed extraction
+    const failedFiles = activeAttachedFiles.filter(f => f.status === 'failed');
+    if (failedFiles.length > 0) {
+        const names = failedFiles.map(f => f.original_filename).join(', ');
+        alert(`Cannot send message with failed attachments: ${names}. Please detach them before sending.`);
+        isProcessingMessage = false;
+        return;
+    }
+
+    // Stage 5E: Collect ready file IDs
+    const readyFileIds = activeAttachedFiles.filter(f => f.status === 'ready').map(f => f.id);
+
     if (input) {
         input.value = '';
         input.style.height = 'auto';
@@ -1133,6 +1396,7 @@ async function sendConversationMessage(text) {
         sendBtn.classList.add('sending');
     }
 
+    let optimisticUserTurn = null;
     try {
         if (!currentConversationId) {
             const createRes = await fetch('/api/conversations', {
@@ -1142,31 +1406,64 @@ async function sendConversationMessage(text) {
             });
 
             if (createRes.status === 401) {
+                if (input) {
+                    input.value = text;
+                    autoGrowComposer(input);
+                }
                 openAuthModal('login');
-                isProcessingMessage = false;
-                if (sendBtn) sendBtn.disabled = false;
                 return;
             }
-            if (!createRes.ok) throw new Error('Failed to initialize conversation');
+            if (!createRes.ok) {
+                if (input) {
+                    input.value = text;
+                    autoGrowComposer(input);
+                }
+                throw new Error('Failed to initialize conversation');
+            }
 
             const createData = await createRes.json();
             currentConversationId = createData.conversation.id;
         }
 
-        appendMessageElement('user', text, new Date().toISOString());
+        // Pass readyFileIds to display attached pills on user message
+        optimisticUserTurn = appendMessageElement('user', text, new Date().toISOString(), null, null, null, readyFileIds);
         scrollChatToBottom();
 
-        appendTypingIndicator();
+        if (isWebSearchEnabled) {
+            appendTypingIndicator('Searching the web...');
+            webSearchStatusTimer = setTimeout(() => {
+                updateTypingStatus('Generating answer with web sources...');
+            }, 1800);
+        } else if (readyFileIds.length > 0) {
+            appendTypingIndicator('Analyzing attached documents...');
+        } else {
+            appendTypingIndicator();
+        }
+
+        const requestPayload = { content: text };
+        if (isWebSearchEnabled) {
+            requestPayload.web_search = true;
+        }
+        if (readyFileIds.length > 0) {
+            requestPayload.file_ids = readyFileIds;
+        }
 
         const res = await fetch(`/api/conversations/${currentConversationId}/messages`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content: text })
+            body: JSON.stringify(requestPayload)
         });
 
         removeTypingIndicator();
 
         if (res.status === 401) {
+            if (optimisticUserTurn && optimisticUserTurn.parentNode) {
+                optimisticUserTurn.remove();
+            }
+            if (input) {
+                input.value = text;
+                autoGrowComposer(input);
+            }
             openAuthModal('login');
             return;
         }
@@ -1178,8 +1475,20 @@ async function sendConversationMessage(text) {
 
         const data = await res.json();
 
+        // Stage 5E Requirement 7: Clear attachment tray ONLY upon successful submission
+        activeAttachedFiles = [];
+        renderAttachmentTray();
+
         if (data.message && data.message.content) {
-            appendMessageElement('assistant', data.message.content, data.message.created_at || new Date().toISOString());
+            appendMessageElement(
+                'assistant',
+                data.message.content,
+                data.message.created_at || new Date().toISOString(),
+                data.message.sources,
+                data.message.id,
+                data.message.document_sources || null,
+                data.message.file_ids || null
+            );
         }
 
         if (data.conversation && data.conversation.title) {
@@ -1198,6 +1507,13 @@ async function sendConversationMessage(text) {
     } catch (err) {
         console.error('Send message error:', err);
         removeTypingIndicator();
+        if (optimisticUserTurn && optimisticUserTurn.parentNode) {
+            optimisticUserTurn.remove();
+        }
+        if (input && !input.value) {
+            input.value = text;
+            autoGrowComposer(input);
+        }
         appendMessageElement('assistant', `⚠️ Sorry, there was an issue processing your request: ${err.message}. Please try again.`);
     } finally {
         isProcessingMessage = false;
@@ -1247,8 +1563,477 @@ async function deleteConversation(event, conversationId) {
 // INITIALIZATION
 // -------------------------------------------------------------------
 
+
+// -------------------------------------------------------------------
+// STAGE 5E: DOCUMENT ATTACHMENT & CONTEXT MANAGEMENT HELPERS
+// -------------------------------------------------------------------
+
+const ALLOWED_EXTENSIONS = ['.pdf', '.txt', '.md', '.markdown', '.csv', '.json'];
+const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MiB
+
+function isValidFileExtension(filename) {
+    if (!filename) return false;
+    const lower = filename.toLowerCase();
+    return ALLOWED_EXTENSIONS.some(ext => lower.endsWith(ext));
+}
+
+function getFileIcon(fileType, filename) {
+    const ext = (fileType || (filename ? filename.split('.').pop() : '')).toLowerCase();
+    switch (ext) {
+        case 'pdf': return '📕';
+        case 'csv': return '📊';
+        case 'json': return '⚙️';
+        case 'md':
+        case 'markdown': return '📝';
+        case 'txt': return '📄';
+        default: return '📄';
+    }
+}
+
+function formatFileSize(bytes) {
+    if (typeof bytes !== 'number' || isNaN(bytes) || bytes <= 0) return '0 B';
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+function openFilePicker() {
+    if (!currentUser) {
+        openAuthModal('login');
+        const authErr = document.getElementById('auth-error');
+        if (authErr) {
+            authErr.textContent = 'Please log in or sign up to attach files to your conversations.';
+            authErr.style.display = 'block';
+        }
+        return;
+    }
+    const fileInput = document.getElementById('file-upload-input');
+    if (fileInput) {
+        fileInput.click();
+    }
+}
+
+async function handleFileSelection(event) {
+    const files = event.target.files;
+    if (!files || files.length === 0) return;
+
+    for (let i = 0; i < files.length; i++) {
+        await uploadFileToCurrentConversation(files[i]);
+    }
+
+    event.target.value = '';
+}
+
+async function uploadFileToCurrentConversation(file) {
+    if (!file) return;
+
+    if (!isValidFileExtension(file.name)) {
+        alert(`Unsupported file type for "${file.name}". ClintFlow supports PDF, TXT, Markdown, CSV, and JSON.`);
+        return;
+    }
+
+    if (file.size > MAX_FILE_SIZE) {
+        alert(`File "${file.name}" exceeds the 10 MiB limit (${formatFileSize(file.size)}). Maximum allowed size is 10 MiB.`);
+        return;
+    }
+
+    if (!currentUser) {
+        openAuthModal('login');
+        return;
+    }
+
+    // Auto-initialize conversation if not already created
+    if (!currentConversationId) {
+        try {
+            const createRes = await fetch('/api/conversations', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ title: 'New Chat' })
+            });
+            if (createRes.status === 401) {
+                openAuthModal('login');
+                return;
+            }
+            if (!createRes.ok) throw new Error('Failed to create conversation');
+            const createData = await createRes.json();
+            currentConversationId = createData.conversation.id;
+            await fetchConversations();
+        } catch (err) {
+            alert(`Could not start conversation for upload: ${err.message}`);
+            return;
+        }
+    }
+
+    // Temporary optimistic file object for immediate UI response
+    const tempId = 'temp_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
+    const tempFileObj = {
+        id: tempId,
+        original_filename: file.name,
+        file_type: file.name.split('.').pop().toLowerCase(),
+        file_size: file.size,
+        status: 'uploading',
+        error_message: null
+    };
+
+    activeAttachedFiles.push(tempFileObj);
+    renderAttachmentTray();
+
+    const formData = new FormData();
+    formData.append('file', file);
+
+    try {
+        const res = await fetch(`/api/conversations/${currentConversationId}/files`, {
+            method: 'POST',
+            body: formData
+        });
+
+        if (res.status === 401) {
+            openAuthModal('login');
+            detachFileFromTurn(tempId);
+            return;
+        }
+
+        const data = await res.json().catch(() => ({}));
+
+        if (!res.ok) {
+            throw new Error(data.error || `Upload failed with status ${res.status}`);
+        }
+
+        const serverFile = data.file;
+
+        // Replace temp optimistic file with real server response
+        const idx = activeAttachedFiles.findIndex(f => f.id === tempId);
+        if (idx !== -1) {
+            activeAttachedFiles[idx] = serverFile;
+        }
+
+        // Add to conversationFiles
+        if (!conversationFiles.some(f => f.id === serverFile.id)) {
+            conversationFiles.push(serverFile);
+        }
+
+        renderAttachmentTray();
+        updateFilesBadge();
+        renderDrawerFilesList();
+
+        if (serverFile.status === 'failed') {
+            console.warn(`File "${serverFile.original_filename}" text extraction failed:`, serverFile.error_message);
+        }
+
+    } catch (err) {
+        console.error('File upload error:', err);
+        const idx = activeAttachedFiles.findIndex(f => f.id === tempId);
+        if (idx !== -1) {
+            activeAttachedFiles[idx].status = 'failed';
+            activeAttachedFiles[idx].error_message = err.message;
+        }
+        renderAttachmentTray();
+        alert(`Failed to upload ${file.name}: ${err.message}`);
+    }
+}
+
+function renderAttachmentTray() {
+    const tray = document.getElementById('attachment-tray');
+    const chipsWrap = document.getElementById('attachment-chips-wrap');
+    const badge = document.getElementById('attached-count-badge');
+    const attachBtn = document.getElementById('attach-file-btn');
+
+    if (!tray || !chipsWrap) return;
+
+    if (!activeAttachedFiles || activeAttachedFiles.length === 0) {
+        tray.style.display = 'none';
+        chipsWrap.innerHTML = '';
+        if (badge) badge.style.display = 'none';
+        if (attachBtn) attachBtn.classList.remove('has-attachments');
+        return;
+    }
+
+    tray.style.display = 'block';
+    if (badge) {
+        badge.textContent = activeAttachedFiles.length;
+        badge.style.display = 'inline-block';
+    }
+    if (attachBtn) {
+        attachBtn.classList.add('has-attachments');
+    }
+
+    chipsWrap.innerHTML = '';
+    activeAttachedFiles.forEach(f => {
+        const chip = document.createElement('div');
+        chip.className = `attachment-chip ${f.status || ''}`;
+
+        const icon = getFileIcon(f.file_type, f.original_filename);
+        let statusHtml = '';
+        if (f.status === 'uploading') {
+            statusHtml = '<span class="chip-status-uploading">⏳ Uploading...</span>';
+        } else if (f.status === 'ready') {
+            statusHtml = '<span class="chip-status-ready">✓ Ready</span>';
+        } else if (f.status === 'failed') {
+            const errTitle = escapeHtml(f.error_message || 'Text extraction failed');
+            statusHtml = `<span class="chip-status-failed" title="${errTitle}">⚠️ Failed</span>`;
+        }
+
+        chip.innerHTML = `
+            <span class="chip-icon">${icon}</span>
+            <div class="chip-info">
+                <span class="chip-name" title="${escapeHtml(f.original_filename)}">${escapeHtml(f.original_filename)}</span>
+                <span class="chip-meta">${formatFileSize(f.file_size)} • ${statusHtml}</span>
+            </div>
+            <button type="button" class="chip-remove-btn" onclick="detachFileFromTurn('${f.id}')" title="Detach from this message" aria-label="Detach file">&times;</button>
+        `;
+        chipsWrap.appendChild(chip);
+    });
+}
+
+function detachFileFromTurn(fileId) {
+    activeAttachedFiles = activeAttachedFiles.filter(f => String(f.id) !== String(fileId));
+    renderAttachmentTray();
+    renderDrawerFilesList();
+}
+
+function toggleFilesDrawer(show = null) {
+    const drawer = document.getElementById('files-drawer');
+    if (!drawer) return;
+
+    const shouldShow = show !== null ? show : (drawer.style.display === 'none' || !drawer.style.display);
+    drawer.style.display = shouldShow ? 'flex' : 'none';
+
+    if (shouldShow && currentConversationId) {
+        fetchConversationFiles(currentConversationId);
+    }
+}
+
+async function fetchConversationFiles(convId) {
+    if (!convId) {
+        conversationFiles = [];
+        updateFilesBadge();
+        renderDrawerFilesList();
+        return;
+    }
+
+    try {
+        const res = await fetch(`/api/conversations/${convId}/files`);
+        if (!res.ok) {
+            conversationFiles = [];
+            updateFilesBadge();
+            renderDrawerFilesList();
+            return;
+        }
+        const data = await res.json();
+        conversationFiles = data.files || [];
+        updateFilesBadge();
+        renderDrawerFilesList();
+    } catch (err) {
+        console.error('Failed to fetch conversation files:', err);
+        conversationFiles = [];
+        updateFilesBadge();
+        renderDrawerFilesList();
+    }
+}
+
+function updateFilesBadge() {
+    const badge = document.getElementById('conv-files-badge');
+    if (!badge) return;
+    const count = conversationFiles.length;
+    badge.textContent = count;
+    badge.style.display = count > 0 ? 'inline-block' : 'none';
+}
+
+function renderDrawerFilesList() {
+    const listEl = document.getElementById('drawer-files-list');
+    if (!listEl) return;
+
+    if (!conversationFiles || conversationFiles.length === 0) {
+        listEl.innerHTML = '<div class="drawer-empty-state">No files uploaded to this conversation yet.</div>';
+        return;
+    }
+
+    listEl.innerHTML = '';
+    conversationFiles.forEach(f => {
+        const item = document.createElement('div');
+        item.className = 'drawer-file-item';
+
+        const icon = getFileIcon(f.file_type, f.original_filename);
+        const isAttached = activeAttachedFiles.some(af => String(af.id) === String(f.id));
+        const statusBadge = f.status === 'ready'
+            ? '<span class="chip-status-ready">✓ Ready</span>'
+            : `<span class="chip-status-failed" title="${escapeHtml(f.error_message || 'Extraction failed')}">⚠️ Failed</span>`;
+
+        item.innerHTML = `
+            <div class="drawer-file-main">
+                <span class="drawer-file-icon">${icon}</span>
+                <div class="drawer-file-details">
+                    <div class="drawer-file-name" title="${escapeHtml(f.original_filename)}">${escapeHtml(f.original_filename)}</div>
+                    <div class="drawer-file-sub">${formatFileSize(f.file_size)} • ${statusBadge}</div>
+                </div>
+            </div>
+            <div class="drawer-file-actions">
+                ${f.status === 'ready' ? `
+                    <button type="button" class="btn-drawer-action btn-attach" onclick="toggleAttachFromDrawer(${f.id})">
+                        ${isAttached ? '✓ Attached' : '＋ Attach to turn'}
+                    </button>
+                ` : ''}
+                <button type="button" class="btn-drawer-action btn-delete" onclick="deleteConversationFile(${f.id})" title="Delete file">
+                    🗑 Delete
+                </button>
+            </div>
+        `;
+        listEl.appendChild(item);
+    });
+}
+
+function toggleAttachFromDrawer(fileId) {
+    const fileObj = conversationFiles.find(f => f.id === fileId);
+    if (!fileObj) return;
+
+    const existingIdx = activeAttachedFiles.findIndex(f => f.id === fileId);
+    if (existingIdx !== -1) {
+        activeAttachedFiles.splice(existingIdx, 1);
+    } else {
+        activeAttachedFiles.push(fileObj);
+    }
+    renderAttachmentTray();
+    renderDrawerFilesList();
+}
+
+async function deleteConversationFile(fileId) {
+    const fileObj = conversationFiles.find(f => f.id === fileId);
+    const name = fileObj ? fileObj.original_filename : 'this file';
+    if (!confirm(`Are you sure you want to delete "${name}" from this conversation?`)) {
+        return;
+    }
+
+    try {
+        const res = await fetch(`/api/conversations/${currentConversationId}/files/${fileId}`, {
+            method: 'DELETE'
+        });
+        if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            throw new Error(data.error || 'Failed to delete file');
+        }
+
+        conversationFiles = conversationFiles.filter(f => f.id !== fileId);
+        activeAttachedFiles = activeAttachedFiles.filter(f => f.id !== fileId);
+
+        renderAttachmentTray();
+        updateFilesBadge();
+        renderDrawerFilesList();
+
+    } catch (err) {
+        alert(`Error deleting file: ${err.message}`);
+    }
+}
+
+function renderDocumentSourceCards(documentSources, msgId = null) {
+    if (!Array.isArray(documentSources) || documentSources.length === 0) return null;
+
+    const safeDocSources = [];
+    documentSources.forEach((src, idx) => {
+        if (!src || typeof src !== 'object') return;
+        const filename = escapeHtml(String(src.filename || 'Document').trim());
+        const page = src.page !== null && src.page !== undefined ? parseInt(src.page, 10) : null;
+        const excerpt = escapeHtml(String(src.excerpt || '').trim());
+        const fileType = String(src.file_type || '').toLowerCase();
+        safeDocSources.push({
+            num: idx + 1,
+            fileId: src.file_id,
+            filename: filename,
+            fileType: fileType,
+            page: page,
+            excerpt: excerpt
+        });
+    });
+
+    if (safeDocSources.length === 0) return null;
+
+    const section = document.createElement('div');
+    section.className = 'chat-doc-sources-section';
+
+    const header = document.createElement('div');
+    header.className = 'chat-doc-sources-header';
+    header.innerHTML = `
+        <span class="sources-header-icon">📑</span>
+        <span class="sources-header-title">Document Sources</span>
+        <span class="doc-sources-badge">${safeDocSources.length}</span>
+    `;
+    section.appendChild(header);
+
+    const grid = document.createElement('div');
+    grid.className = 'chat-doc-sources-grid';
+
+    safeDocSources.forEach(s => {
+        const card = document.createElement('div');
+        card.className = 'doc-source-card';
+        if (msgId) {
+            card.id = `doc-source-${msgId}-${s.num}`;
+        }
+
+        const icon = getFileIcon(s.fileType, s.filename);
+        const pageBadge = s.page ? `<span class="doc-page-badge">Page ${s.page}</span>` : '';
+
+        card.innerHTML = `
+            <div class="doc-source-card-header">
+                <div class="doc-source-card-title-wrap">
+                    <span class="chip-icon">${icon}</span>
+                    <span class="doc-source-card-title" title="${s.filename}">${s.filename}</span>
+                </div>
+                ${pageBadge}
+            </div>
+            ${s.excerpt ? `<div class="doc-source-excerpt" title="Excerpt from ${s.filename}">"${s.excerpt}"</div>` : ''}
+        `;
+
+        grid.appendChild(card);
+    });
+
+    section.appendChild(grid);
+    return section;
+}
+
+function setupDragAndDrop() {
+    const chatMain = document.querySelector('.chat-main');
+    const overlay = document.getElementById('chat-drop-overlay');
+    if (!chatMain || !overlay) return;
+
+    let dragCounter = 0;
+
+    ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
+        chatMain.addEventListener(eventName, e => {
+            e.preventDefault();
+            e.stopPropagation();
+        }, false);
+    });
+
+    chatMain.addEventListener('dragenter', e => {
+        dragCounter++;
+        if (e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files')) {
+            overlay.style.display = 'flex';
+        }
+    });
+
+    chatMain.addEventListener('dragleave', e => {
+        dragCounter--;
+        if (dragCounter <= 0) {
+            dragCounter = 0;
+            overlay.style.display = 'none';
+        }
+    });
+
+    chatMain.addEventListener('drop', async e => {
+        dragCounter = 0;
+        overlay.style.display = 'none';
+        const files = e.dataTransfer ? e.dataTransfer.files : null;
+        if (!files || files.length === 0) return;
+
+        for (let i = 0; i < files.length; i++) {
+            await uploadFileToCurrentConversation(files[i]);
+        }
+    });
+}
+
 window.addEventListener('DOMContentLoaded', () => {
     checkAuthState();
+    updateWebSearchToggleUI();
+    setupDragAndDrop();
 
     const composerInput = document.getElementById('composer-input');
     if (composerInput) {

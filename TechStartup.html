@@ -168,9 +168,21 @@
                    </div>
                 </div>
                 <div class="chat-header-right">
+                   <button id="header-files-btn" class="btn-outline chat-header-action" onclick="toggleFilesDrawer()" type="button" title="View files in this conversation">
+                      📁 Files <span id="conv-files-badge" class="conv-files-badge" style="display:none;">0</span>
+                   </button>
                    <button id="header-new-chat-btn" class="btn-outline chat-header-action" onclick="createNewConversation()" type="button" title="Start a fresh conversation">
                       ＋ New Chat
                    </button>
+                </div>
+             </div>
+
+             <!-- DRAG AND DROP OVERLAY -->
+             <div id="chat-drop-overlay" class="chat-drop-overlay" style="display:none;">
+                <div class="drop-overlay-content">
+                   <span class="drop-overlay-icon">📁</span>
+                   <h4>Drop documents here</h4>
+                   <p>Attach PDF, TXT, MD, CSV, or JSON (max 10 MiB)</p>
                 </div>
              </div>
 
@@ -181,6 +193,11 @@
 
              <!-- COMPOSER AT BOTTOM -->
              <div class="chat-composer-wrap">
+                <!-- ATTACHMENT TRAY -->
+                <div id="attachment-tray" class="attachment-tray" style="display:none;">
+                   <div id="attachment-chips-wrap" class="attachment-chips-wrap"></div>
+                </div>
+
                 <form id="chat-form" class="chat-composer" onsubmit="handleComposerSubmit(event)">
                    <textarea
                       id="composer-input"
@@ -191,6 +208,15 @@
                       aria-label="Chat input message"
                    ></textarea>
                    <div class="composer-actions">
+                      <input type="file" id="file-upload-input" multiple accept=".pdf,.txt,.md,.markdown,.csv,.json" style="display:none;" onchange="handleFileSelection(event)">
+                      <button id="attach-file-btn" class="composer-attach-btn" onclick="openFilePicker()" type="button" title="Attach documents (PDF, TXT, MD, CSV, JSON - Max 10MB)" aria-label="Attach documents">
+                         <span class="attach-icon">📎</span>
+                         <span id="attached-count-badge" class="attached-count-badge" style="display:none;">0</span>
+                      </button>
+                      <button id="web-search-toggle" class="composer-search-toggle" onclick="toggleWebSearch()" type="button" role="switch" aria-checked="false" title="Search the web with ClintFlow (Disabled)" aria-label="Toggle web search">
+                         <span class="search-toggle-icon">🌐</span>
+                         <span class="search-toggle-text">Search</span>
+                      </button>
                       <button id="mic-btn" class="composer-mic-btn" onclick="startVoiceInput()" type="button" title="Voice Input" aria-label="Voice input">🎤</button>
                       <button id="composer-send-btn" class="composer-send-btn" type="submit" title="Send message" aria-label="Send message">
                          <span class="send-icon">➤</span>
@@ -201,6 +227,27 @@
                    <span>Press <strong>Enter</strong> to send • <strong>Shift + Enter</strong> for newline</span>
                    <span id="char-counter" class="char-counter"></span>
                 </div>
+             </div>
+          </div>
+       </div>
+
+       <!-- CONVERSATION FILES DRAWER -->
+       <div id="files-drawer" class="files-drawer" style="display:none;">
+          <div class="files-drawer-header">
+             <div class="files-drawer-title-area">
+                <h3>📁 Conversation Files</h3>
+                <p>Documents uploaded to this conversation</p>
+             </div>
+             <button class="files-drawer-close-btn" onclick="toggleFilesDrawer(false)" type="button" aria-label="Close Files Drawer">&times;</button>
+          </div>
+          <div class="files-drawer-body">
+             <div class="files-upload-dropzone" onclick="openFilePicker()">
+                <span class="dropzone-icon">📤</span>
+                <p><strong>Click to upload</strong> or drag &amp; drop</p>
+                <span>PDF, TXT, MD, CSV, JSON up to 10 MiB</span>
+             </div>
+             <div id="drawer-files-list" class="drawer-files-list">
+                <!-- Rendered dynamically -->
              </div>
           </div>
        </div>

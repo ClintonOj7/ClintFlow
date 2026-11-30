@@ -1,17 +1,20 @@
 """
-ClintFlow Database Layer (Phase 2A, Phase 2B, Phase 2C & Phase 3A)
+ClintFlow Database Layer (Phase 2A, 2B, 2C, 3A, 4B & Phase 5B)
 
 Provides a clean, modular SQLite database interface using Python's built-in sqlite3,
 hashlib, and secrets modules.
 Handles connection management, foreign key enforcement, schema initialization,
 secure PBKDF2 password hashing, server-side session management,
 parameterized queries for users, sessions, documents, usage tracking,
-and persistent conversations & messages (Phase 3A).
+persistent conversations & messages (Phase 3A), optional web-search
+source metadata attached to assistant messages (Phase 4B), and
+secure conversation file attachment metadata (Phase 5B).
 """
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import os
 import secrets
 import sqlite3
@@ -167,7 +170,89 @@ def init_db(db_path=None):
     """
     with get_db(db_path) as conn:
         conn.executescript(schema_sql)
+
+    # Run additive Phase 4B, Phase 5B, and Stage 5E migrations (idempotent — safe on existing databases)
+    migrate_messages_add_sources(db_path)
+    migrate_phase5b_files(db_path)
+    migrate_messages_add_document_sources(db_path)
+
     return True
+
+
+# -------------------------------------------------------------------
+# Phase 4B Migration: Optional sources column on messages
+# -------------------------------------------------------------------
+
+def migrate_messages_add_sources(db_path=None):
+    """
+    Phase 4B: Adds an optional 'sources' column (TEXT, nullable) to the messages
+    table to store JSON-serialised web-search source metadata.
+
+    Idempotent — safe to run on databases that already have the column.
+    SQLite does not support ALTER TABLE … ADD COLUMN IF NOT EXISTS, so we catch
+    the 'duplicate column name' OperationalError and treat it as a no-op.
+    All existing rows will receive NULL for the new column automatically.
+    """
+    with get_db(db_path) as conn:
+        try:
+            conn.execute("ALTER TABLE messages ADD COLUMN sources TEXT DEFAULT NULL;")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+
+
+def migrate_messages_add_document_sources(db_path=None):
+    """
+    Stage 5E: Adds an optional 'document_sources' column (TEXT, nullable) to the
+    messages table to persist JSON-serialised retrieved document source attribution.
+
+    Idempotent — safe to run on databases that already have the column.
+    All existing rows receive NULL for the new column without data loss.
+    """
+    with get_db(db_path) as conn:
+        try:
+            conn.execute("ALTER TABLE messages ADD COLUMN document_sources TEXT DEFAULT NULL;")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+
+
+def migrate_phase5b_files(db_path=None):
+    """
+    Phase 5B: Adds conversation_files table with foreign key cascades and indexes,
+    and adds an optional 'file_ids' column (TEXT, nullable) to messages table.
+
+    Idempotent — safe to run on existing databases repeatedly.
+    """
+    schema_sql = """
+    CREATE TABLE IF NOT EXISTS conversation_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        storage_id TEXT UNIQUE NOT NULL,
+        original_filename TEXT NOT NULL,
+        file_type TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        file_size INTEGER NOT NULL,
+        extracted_text TEXT DEFAULT NULL,
+        text_length INTEGER DEFAULT 0,
+        status TEXT NOT NULL CHECK(status IN ('uploaded', 'ready', 'failed')),
+        error_message TEXT DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_files_conversation_id ON conversation_files(conversation_id);
+    CREATE INDEX IF NOT EXISTS idx_files_user_id ON conversation_files(user_id);
+    """
+    with get_db(db_path) as conn:
+        conn.executescript(schema_sql)
+        try:
+            conn.execute("ALTER TABLE messages ADD COLUMN file_ids TEXT DEFAULT NULL;")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
 
 
 
@@ -575,22 +660,54 @@ def update_conversation_title(conversation_id: int, user_id: int, title: str, db
         return cursor.rowcount > 0
 
 
-def add_message(conversation_id: int, role: str, content: str, db_path=None) -> int:
+def add_message(conversation_id: int, role: str, content: str,
+                sources=None, file_ids=None, document_sources=None, db_path=None) -> int:
     """
     Appends a message to a conversation.
     Role must be one of 'user', 'assistant', 'system'.
+    sources — optional list of web-search result dicts (Phase 4B).
+    file_ids — optional list of file IDs attached to this turn (Phase 5B).
+    document_sources — optional list of retrieved document source dicts (Stage 5E).
     Returns the newly created message ID.
     Automatically updates the parent conversation's updated_at timestamp via trigger.
     Raises sqlite3.IntegrityError if conversation_id does not exist or role is invalid.
     """
     if role not in ("user", "assistant", "system"):
         raise ValueError(f"Invalid message role '{role}'. Must be 'user', 'assistant', or 'system'.")
+
+    sources_json = None
+    if sources is not None:
+        try:
+            sources_json = json.dumps(sources, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            import sys as _sys
+            print(f"[WARN] Could not serialise sources to JSON: {exc}", file=_sys.stderr)
+            sources_json = None
+
+    file_ids_json = None
+    if file_ids is not None:
+        try:
+            file_ids_json = json.dumps(file_ids, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            import sys as _sys
+            print(f"[WARN] Could not serialise file_ids to JSON: {exc}", file=_sys.stderr)
+            file_ids_json = None
+
+    document_sources_json = None
+    if document_sources is not None:
+        try:
+            document_sources_json = json.dumps(document_sources, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            import sys as _sys
+            print(f"[WARN] Could not serialise document_sources to JSON: {exc}", file=_sys.stderr)
+            document_sources_json = None
+
     query = """
-    INSERT INTO messages (conversation_id, role, content)
-    VALUES (?, ?, ?);
+    INSERT INTO messages (conversation_id, role, content, sources, file_ids, document_sources)
+    VALUES (?, ?, ?, ?, ?, ?);
     """
     with get_db(db_path) as conn:
-        cursor = conn.execute(query, (conversation_id, role, str(content)))
+        cursor = conn.execute(query, (conversation_id, role, str(content), sources_json, file_ids_json, document_sources_json))
         return cursor.lastrowid
 
 
@@ -600,6 +717,9 @@ def get_conversation_messages(conversation_id: int, user_id: int, db_path=None):
     ONLY if the conversation belongs to user_id.
     Returns None if conversation does not exist or belongs to another user.
     Returns a list of message dicts (may be empty) if authorized.
+
+    Each dict includes a 'sources' key (Phase 4B): a list of web-search source
+    dicts if the message was produced with web search, otherwise None.
     """
     # Verify ownership through conversations table first
     conv = get_user_conversation(conversation_id, user_id, db_path=db_path)
@@ -607,7 +727,7 @@ def get_conversation_messages(conversation_id: int, user_id: int, db_path=None):
         return None
 
     query = """
-    SELECT id, conversation_id, role, content, created_at
+    SELECT id, conversation_id, role, content, created_at, sources, file_ids, document_sources
     FROM messages
     WHERE conversation_id = ?
     ORDER BY created_at ASC, id ASC;
@@ -615,16 +735,177 @@ def get_conversation_messages(conversation_id: int, user_id: int, db_path=None):
     with get_db(db_path) as conn:
         cursor = conn.execute(query, (conversation_id,))
         rows = cursor.fetchall()
-        return [
-            {
+        result = []
+        for row in rows:
+            sources_raw = row["sources"]
+            if sources_raw:
+                try:
+                    parsed_sources = json.loads(sources_raw)
+                except (json.JSONDecodeError, ValueError):
+                    parsed_sources = None
+            else:
+                parsed_sources = None
+
+            file_ids_raw = row["file_ids"] if "file_ids" in row.keys() else None
+            if file_ids_raw:
+                try:
+                    parsed_file_ids = json.loads(file_ids_raw)
+                except (json.JSONDecodeError, ValueError):
+                    parsed_file_ids = None
+            else:
+                parsed_file_ids = None
+
+            doc_sources_raw = row["document_sources"] if "document_sources" in row.keys() else None
+            if doc_sources_raw:
+                try:
+                    parsed_doc_sources = json.loads(doc_sources_raw)
+                    if not isinstance(parsed_doc_sources, list):
+                        parsed_doc_sources = []
+                except (json.JSONDecodeError, ValueError):
+                    parsed_doc_sources = []
+            else:
+                parsed_doc_sources = []
+
+            result.append({
                 "id": row["id"],
                 "conversation_id": row["conversation_id"],
                 "role": row["role"],
                 "content": row["content"],
                 "created_at": row["created_at"],
-            }
-            for row in rows
-        ]
+                "sources": parsed_sources,
+                "file_ids": parsed_file_ids,
+                "document_sources": parsed_doc_sources,
+            })
+        return result
+
+
+# -------------------------------------------------------------------
+# Conversation Files Helpers (Phase 5B)
+# -------------------------------------------------------------------
+
+def create_conversation_file(conversation_id: int, user_id: int, storage_id: str,
+                             original_filename: str, file_type: str, mime_type: str,
+                             file_size: int, status: str = "uploaded",
+                             extracted_text: str = None, text_length: int = 0,
+                             error_message: str = None, db_path=None) -> int:
+    """
+    Creates a new file record for an uploaded conversation attachment.
+    All inputs are parameterized to prevent injection.
+    Returns newly created file ID.
+    """
+    query = """
+    INSERT INTO conversation_files
+      (conversation_id, user_id, storage_id, original_filename, file_type, mime_type, file_size,
+       status, extracted_text, text_length, error_message)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    """
+    with get_db(db_path) as conn:
+        cursor = conn.execute(query, (
+            conversation_id, user_id, storage_id, original_filename,
+            file_type, mime_type, file_size, status,
+            extracted_text, text_length, error_message
+        ))
+        return cursor.lastrowid
+
+
+def update_conversation_file_extraction(file_id: int, conversation_id: int, user_id: int,
+                                        status: str, extracted_text: str = None,
+                                        text_length: int = 0, error_message: str = None,
+                                        db_path=None) -> bool:
+    """
+    Updates extraction results (status, extracted_text, text_length, error_message)
+    for a file scoped strictly to conversation_id and user_id.
+    Returns True if a row was updated, False otherwise.
+    """
+    query = """
+    UPDATE conversation_files
+    SET status = ?,
+        extracted_text = ?,
+        text_length = ?,
+        error_message = ?
+    WHERE id = ? AND conversation_id = ? AND user_id = ?;
+    """
+    with get_db(db_path) as conn:
+        cursor = conn.execute(query, (
+            status, extracted_text, text_length, error_message,
+            file_id, conversation_id, user_id
+        ))
+        return cursor.rowcount > 0
+
+
+def get_conversation_file(file_id: int, conversation_id: int, user_id: int, db_path=None):
+    """
+    Retrieves a single file record ONLY if it belongs to user_id and conversation_id.
+    Returns None if unauthorized or nonexistent.
+    """
+    query = """
+    SELECT id, conversation_id, user_id, storage_id, original_filename,
+           file_type, mime_type, file_size, extracted_text, text_length,
+           status, error_message, created_at
+    FROM conversation_files
+    WHERE id = ? AND conversation_id = ? AND user_id = ?;
+    """
+    with get_db(db_path) as conn:
+        cursor = conn.execute(query, (file_id, conversation_id, user_id))
+        row = cursor.fetchone()
+        if row:
+            return dict(row)
+        return None
+
+
+def list_conversation_files(conversation_id: int, user_id: int, db_path=None) -> list:
+    """
+    Returns list of file metadata records for a conversation owned by user_id.
+    Excludes large extracted_text content from list responses.
+    """
+    conv = get_user_conversation(conversation_id, user_id, db_path=db_path)
+    if conv is None:
+        return []
+
+    query = """
+    SELECT id, conversation_id, user_id, storage_id, original_filename,
+           file_type, mime_type, file_size, text_length, status, error_message, created_at
+    FROM conversation_files
+    WHERE conversation_id = ? AND user_id = ?
+    ORDER BY created_at ASC, id ASC;
+    """
+    with get_db(db_path) as conn:
+        cursor = conn.execute(query, (conversation_id, user_id))
+        rows = cursor.fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_conversation_files_by_conversation(conversation_id: int, user_id: int, db_path=None) -> list:
+    """
+    Returns all file records (including storage_id) for conversation cleanup.
+    Strictly verifies ownership by user_id.
+    """
+    conv = get_user_conversation(conversation_id, user_id, db_path=db_path)
+    if conv is None:
+        return []
+
+    query = """
+    SELECT id, conversation_id, user_id, storage_id
+    FROM conversation_files
+    WHERE conversation_id = ? AND user_id = ?;
+    """
+    with get_db(db_path) as conn:
+        cursor = conn.execute(query, (conversation_id, user_id))
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def delete_conversation_file(file_id: int, conversation_id: int, user_id: int, db_path=None) -> bool:
+    """
+    Deletes a conversation file record ONLY if it belongs to user_id and conversation_id.
+    Returns True if a row was deleted, False otherwise.
+    """
+    query = """
+    DELETE FROM conversation_files
+    WHERE id = ? AND conversation_id = ? AND user_id = ?;
+    """
+    with get_db(db_path) as conn:
+        cursor = conn.execute(query, (file_id, conversation_id, user_id))
+        return cursor.rowcount > 0
 
 
 if __name__ == "__main__":

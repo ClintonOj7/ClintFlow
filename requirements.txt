@@ -1,0 +1,2 @@
+# ClintFlow Dependencies (Phase 5C)
+pypdf==6.21.4
