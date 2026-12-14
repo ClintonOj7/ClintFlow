@@ -201,7 +201,7 @@ def init_db(db_path=None):
     with get_db(db_path) as conn:
         conn.executescript(schema_sql)
 
-    # Run additive Phase 4B, Phase 5B, Stage 5E, Phase 6A, Phase 6B.1, 6B.3, and 6B.4 migrations (idempotent — safe on existing databases)
+    # Run additive Phase 4B, Phase 5B, Stage 5E, Phase 6A, Phase 6B.1, 6B.3, 6B.4, and 6C.2 migrations (idempotent — safe on existing databases)
     migrate_messages_add_sources(db_path)
     migrate_phase5b_files(db_path)
     migrate_messages_add_document_sources(db_path)
@@ -209,6 +209,7 @@ def init_db(db_path=None):
     migrate_phase6b_foundation(db_path)
     migrate_phase6b3_reservations(db_path)
     migrate_phase6b4_storage_reservations(db_path)
+    migrate_phase6c2_billing_foundation(db_path)
 
     return True
 
@@ -514,6 +515,79 @@ def migrate_phase6b4_storage_reservations(db_path=None):
         ON storage_reservations(user_id, status);
     """
     with get_db(db_path) as conn:
+        conn.executescript(schema_sql)
+
+
+def migrate_phase6c2_billing_foundation(db_path=None):
+    """
+    Phase 6C.2: Enhances plan_prices (is_active) and subscriptions (plan_price_id),
+    and creates payment_transactions and billing_events tables with strict constraints
+    and audit-preserving foreign keys. Idempotent and safe on existing databases.
+    """
+    schema_sql = """
+    CREATE TABLE IF NOT EXISTS payment_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER DEFAULT NULL,
+        subscription_id INTEGER DEFAULT NULL,
+        plan_id TEXT DEFAULT NULL,
+        plan_price_id INTEGER DEFAULT NULL,
+        interval TEXT NOT NULL CHECK(interval IN ('monthly', 'annual')),
+        currency TEXT NOT NULL CHECK(length(trim(currency)) > 0),
+        amount_minor INTEGER NOT NULL CHECK(amount_minor >= 0),
+        provider TEXT NOT NULL CHECK(length(trim(provider)) > 0),
+        provider_reference TEXT UNIQUE NOT NULL CHECK(length(trim(provider_reference)) > 0),
+        provider_transaction_id TEXT DEFAULT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending', 'succeeded', 'failed', 'refunded', 'partially_refunded')),
+        refunded_amount_minor INTEGER NOT NULL DEFAULT 0 CHECK(refunded_amount_minor >= 0 AND refunded_amount_minor <= amount_minor),
+        verified_at TIMESTAMP DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+        FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE SET NULL,
+        FOREIGN KEY (plan_id) REFERENCES plans(id) ON DELETE SET NULL,
+        FOREIGN KEY (plan_price_id) REFERENCES plan_prices(id) ON DELETE SET NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_payment_tx_user_id ON payment_transactions(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_payment_tx_subscription_id ON payment_transactions(subscription_id);
+    CREATE INDEX IF NOT EXISTS idx_payment_tx_provider_ref ON payment_transactions(provider, provider_reference);
+
+    CREATE TRIGGER IF NOT EXISTS trg_payment_transactions_updated_at
+    AFTER UPDATE ON payment_transactions
+    FOR EACH ROW
+    WHEN OLD.updated_at = NEW.updated_at
+    BEGIN
+        UPDATE payment_transactions SET updated_at = CURRENT_TIMESTAMP WHERE id = OLD.id;
+    END;
+
+    CREATE TABLE IF NOT EXISTS billing_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        provider TEXT NOT NULL CHECK(length(trim(provider)) > 0),
+        provider_event_id TEXT NOT NULL CHECK(length(trim(provider_event_id)) > 0),
+        event_type TEXT NOT NULL CHECK(length(trim(event_type)) > 0),
+        payload_json TEXT NOT NULL,
+        processing_status TEXT NOT NULL CHECK(processing_status IN ('pending', 'processing', 'processed', 'failed')),
+        received_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        processing_started_at TIMESTAMP DEFAULT NULL,
+        processed_at TIMESTAMP DEFAULT NULL,
+        last_error TEXT DEFAULT NULL,
+        UNIQUE(provider, provider_event_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_billing_events_status ON billing_events(processing_status);
+    CREATE INDEX IF NOT EXISTS idx_billing_events_received_at ON billing_events(received_at);
+    """
+
+    with get_db(db_path) as conn:
+        for alter_sql in (
+            "ALTER TABLE plan_prices ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1));",
+            "ALTER TABLE subscriptions ADD COLUMN plan_price_id INTEGER DEFAULT NULL REFERENCES plan_prices(id) ON DELETE SET NULL;",
+        ):
+            try:
+                conn.execute(alter_sql)
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
         conn.executescript(schema_sql)
 
 
