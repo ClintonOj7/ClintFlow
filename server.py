@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import billing_providers as _billing_providers
 import db
 import document_extractor as _document_extractor
 import document_retriever as _document_retriever
@@ -298,6 +299,10 @@ class ClintFlowHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_login()
         elif clean_path == "/api/auth/logout":
             self.handle_logout()
+        elif clean_path == "/api/billing/checkout":
+            self.handle_billing_checkout()
+        elif clean_path == "/api/billing/verify":
+            self.handle_billing_verify()
         elif clean_path == "/api/conversations":
             self.handle_create_conversation()
         elif re.match(r"^/api/conversations/\d+/files/\d+/process$", clean_path):
@@ -406,6 +411,217 @@ class ClintFlowHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         self.send_json_response(200, {"plans": plans})
+
+    # ---------------------------------------------------------------
+    # Phase 6C.3 -- Secure Checkout & Payment Verification Endpoints
+    # ---------------------------------------------------------------
+
+    def _get_paystack_provider(self):
+        return _billing_providers.PaystackProvider()
+
+    @staticmethod
+    def _sanitize_subscription_public(sub: dict):
+        if not isinstance(sub, dict):
+            return None
+        return {
+            "id": sub.get("id"),
+            "plan_id": sub.get("plan_id"),
+            "plan_price_id": sub.get("plan_price_id"),
+            "status": sub.get("status"),
+            "provider": sub.get("provider"),
+            "currency": sub.get("currency"),
+            "current_period_start": sub.get("current_period_start"),
+            "current_period_end": sub.get("current_period_end"),
+            "cancel_at_period_end": bool(sub.get("cancel_at_period_end")),
+            "recurring_active": bool(sub.get("provider_subscription_id")),
+        }
+
+    @staticmethod
+    def _sanitize_transaction_public(tx: dict):
+        if not isinstance(tx, dict):
+            return None
+        return {
+            "id": tx.get("id"),
+            "plan_id": tx.get("plan_id"),
+            "plan_price_id": tx.get("plan_price_id"),
+            "interval": tx.get("interval"),
+            "currency": tx.get("currency"),
+            "amount_minor": tx.get("amount_minor"),
+            "provider": tx.get("provider"),
+            "provider_reference": tx.get("provider_reference"),
+            "provider_transaction_id": tx.get("provider_transaction_id"),
+            "status": tx.get("status"),
+            "verified_at": tx.get("verified_at"),
+            "created_at": tx.get("created_at"),
+        }
+
+    def _drain_small_body(self):
+        try:
+            cl = int(self.headers.get("Content-Length", 0))
+            if 0 < cl <= 65536:
+                self.rfile.read(cl)
+        except Exception:
+            pass
+
+    def handle_billing_checkout(self):
+        """POST /api/billing/checkout — initiates Paystack checkout from server-side plan_prices."""
+        user = self.get_authenticated_user()
+        if not user:
+            self._drain_small_body()
+            self.send_json_response(401, {"error": "Authentication required."})
+            return
+
+        data = self.read_json_body()
+        if data is None:
+            return
+        if not isinstance(data, dict):
+            self.send_json_response(400, {"error": "Invalid JSON payload."})
+            return
+
+        plan_id = str(data.get("plan_id") or "").strip().lower()
+        interval = str(data.get("interval") or "monthly").strip().lower()
+        currency = str(data.get("currency") or "NGN").strip().upper()
+
+        if plan_id not in ("pro", "business"):
+            self.send_json_response(400, {"error": "Invalid plan_id. Must be 'pro' or 'business'."})
+            return
+        if interval not in ("monthly", "annual"):
+            self.send_json_response(400, {"error": "Invalid interval. Must be 'monthly' or 'annual'."})
+            return
+        if not re.match(r"^[A-Z]{3}$", currency):
+            self.send_json_response(400, {"error": "Invalid currency code."})
+            return
+
+        plan_price = db.get_active_plan_price(plan_id, interval, currency, provider="paystack")
+        if plan_price is None or int(plan_price.get("amount_minor") or 0) <= 0:
+            self.send_json_response(404, {"error": "No active Paystack price found for the requested plan."})
+            return
+
+        provider_ref = f"cf_{user['id']}_{secrets.token_hex(12)}"
+        tx_res = db.create_pending_payment_transaction(user["id"], plan_price, provider_ref)
+        if not tx_res["success"]:
+            reason = tx_res.get("reason")
+            if reason == "already_on_plan":
+                self.send_json_response(409, {"error": "You already have an active subscription to this plan."})
+            elif reason == "duplicate_reference":
+                self.send_json_response(409, {"error": "Duplicate payment reference; please retry."})
+            else:
+                self.send_json_response(500, {"error": "Failed to create pending payment transaction."})
+            return
+
+        callback_url = os.environ.get("PAYSTACK_CALLBACK_URL", "").strip()
+        try:
+            provider = self._get_paystack_provider()
+            checkout = provider.initialize_checkout(
+                email=user["email"],
+                plan_price=plan_price,
+                callback_url=callback_url,
+                reference=provider_ref,
+                metadata={
+                    "user_id": user["id"],
+                    "plan_id": plan_id,
+                    "interval": interval,
+                    "plan_price_id": plan_price["id"],
+                },
+            )
+        except _billing_providers.BillingConfigurationError as exc:
+            db.mark_payment_transaction_failed(user["id"], provider_ref)
+            print(f"[ERROR] Billing configuration error: {exc}", file=sys.stderr)
+            self.send_json_response(500, {"error": "Payment provider is not configured."})
+            return
+        except _billing_providers.BillingTimeoutError:
+            db.mark_payment_transaction_failed(user["id"], provider_ref)
+            self.send_json_response(504, {"error": "Payment provider timed out. Please try again."})
+            return
+        except _billing_providers.BillingProviderError as exc:
+            db.mark_payment_transaction_failed(user["id"], provider_ref)
+            print(f"[WARN] Paystack checkout initialization failed: {exc}", file=sys.stderr)
+            self.send_json_response(502, {"error": "Failed to initialize payment checkout."})
+            return
+
+        self.send_json_response(200, {
+            "checkout_url": checkout["checkout_url"],
+            "provider_reference": checkout["provider_reference"],
+            "plan_id": plan_id,
+            "interval": interval,
+            "currency": plan_price["currency"],
+            "amount_minor": plan_price["amount_minor"],
+        })
+
+    def handle_billing_verify(self):
+        """POST /api/billing/verify — server-side Paystack verification & transactional activation."""
+        user = self.get_authenticated_user()
+        if not user:
+            self._drain_small_body()
+            self.send_json_response(401, {"error": "Authentication required."})
+            return
+
+        data = self.read_json_body()
+        if data is None:
+            return
+        if not isinstance(data, dict):
+            self.send_json_response(400, {"error": "Invalid JSON payload."})
+            return
+
+        reference = str(data.get("reference") or data.get("provider_reference") or "").strip()
+        if not reference or len(reference) > 128:
+            self.send_json_response(400, {"error": "A valid transaction reference is required."})
+            return
+
+        tx = db.get_payment_transaction_by_reference(reference, user_id=user["id"])
+        if tx is None:
+            self.send_json_response(404, {"error": "Payment transaction not found."})
+            return
+
+        if tx["status"] == "succeeded":
+            res = db.verify_and_activate_subscription(user["id"], reference, {"status": "succeeded"})
+            self.send_json_response(200, {
+                "verified": True,
+                "idempotent": True,
+                "recurring_active": res.get("recurring_active", False),
+                "subscription": self._sanitize_subscription_public(res.get("subscription")),
+                "transaction": self._sanitize_transaction_public(res.get("transaction")),
+            })
+            return
+
+        if tx["status"] != "pending":
+            self.send_json_response(409, {
+                "error": "transaction_not_pending",
+                "message": f"Transaction cannot be verified in '{tx['status']}' state.",
+            })
+            return
+
+        try:
+            provider = self._get_paystack_provider()
+            verified_data = provider.verify_transaction(reference)
+        except _billing_providers.BillingConfigurationError as exc:
+            print(f"[ERROR] Billing configuration error during verify: {exc}", file=sys.stderr)
+            self.send_json_response(500, {"error": "Payment provider is not configured."})
+            return
+        except _billing_providers.BillingTimeoutError:
+            self.send_json_response(504, {"error": "Payment verification timed out. Please try again."})
+            return
+        except _billing_providers.BillingProviderError as exc:
+            print(f"[WARN] Paystack verify failed for {reference}: {exc}", file=sys.stderr)
+            self.send_json_response(502, {"error": "Failed to verify payment with provider."})
+            return
+
+        res = db.verify_and_activate_subscription(user["id"], reference, verified_data)
+        if not res["success"]:
+            status_code = res.get("http_status", 400)
+            self.send_json_response(status_code, {
+                "error": res["reason"],
+                "message": f"Payment verification rejected: {res['reason']}.",
+            })
+            return
+
+        self.send_json_response(200, {
+            "verified": True,
+            "idempotent": res.get("idempotent", False),
+            "recurring_active": res.get("recurring_active", False),
+            "subscription": self._sanitize_subscription_public(res.get("subscription")),
+            "transaction": self._sanitize_transaction_public(res.get("transaction")),
+        })
 
     def handle_signup(self):
         data = self.read_json_body()

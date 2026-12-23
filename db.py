@@ -1866,6 +1866,294 @@ def cleanup_stale_reservations(
 
 
 # -------------------------------------------------------------------
+# Phase 6C.3: Checkout & Payment Verification Helpers
+# -------------------------------------------------------------------
+
+def get_active_plan_price(
+    plan_id: str,
+    interval: str,
+    currency: str,
+    provider: str = "paystack",
+    db_path=None,
+):
+    """
+    Retrieves an active server-side plan_prices record joined with an active plan.
+    Never returns inactive prices or prices for inactive plans.
+    """
+    if not isinstance(plan_id, str) or not isinstance(interval, str) or not isinstance(currency, str):
+        return None
+    query = """
+    SELECT pp.id, pp.plan_id, pp.currency, pp.interval, pp.amount_minor,
+           pp.provider, pp.provider_plan_code, pp.is_active
+    FROM plan_prices pp
+    JOIN plans p ON p.id = pp.plan_id
+    WHERE pp.plan_id = ?
+      AND pp.interval = ?
+      AND UPPER(pp.currency) = UPPER(?)
+      AND pp.provider = ?
+      AND pp.is_active = 1
+      AND p.is_active = 1
+    LIMIT 1;
+    """
+    with get_db(db_path) as conn:
+        row = conn.execute(
+            query,
+            (plan_id.strip(), interval.strip(), currency.strip(), provider.strip()),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def create_pending_payment_transaction(
+    user_id: int,
+    plan_price: dict,
+    provider_reference: str,
+    db_path=None,
+) -> dict:
+    """
+    Atomically validates user eligibility and records a 'pending' payment_transactions row
+    using authoritative server-side plan_price fields.
+    """
+    if not _is_valid_user_id(user_id):
+        return {"success": False, "reason": "invalid_user"}
+    if not isinstance(plan_price, dict) or not isinstance(provider_reference, str) or not provider_reference.strip():
+        return {"success": False, "reason": "invalid_arguments"}
+
+    try:
+        with get_immediate_db(db_path) as conn:
+            user_row = conn.execute("SELECT id FROM users WHERE id = ?;", (user_id,)).fetchone()
+            if user_row is None:
+                return {"success": False, "reason": "user_not_found"}
+
+            existing_sub = conn.execute(
+                """
+                SELECT id, plan_id, status FROM subscriptions
+                WHERE user_id = ? AND status IN ('active', 'trialing', 'past_due')
+                ORDER BY id DESC LIMIT 1;
+                """,
+                (user_id,),
+            ).fetchone()
+            if existing_sub is not None and existing_sub["plan_id"] == plan_price["plan_id"] and existing_sub["status"] == "active":
+                return {"success": False, "reason": "already_on_plan"}
+
+            cur = conn.execute(
+                """
+                INSERT INTO payment_transactions (
+                    user_id, subscription_id, plan_id, plan_price_id, interval,
+                    currency, amount_minor, provider, provider_reference, status, refunded_amount_minor
+                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', 0);
+                """,
+                (
+                    user_id,
+                    plan_price["plan_id"],
+                    plan_price["id"],
+                    plan_price["interval"],
+                    str(plan_price["currency"]).upper(),
+                    int(plan_price["amount_minor"]),
+                    plan_price["provider"],
+                    provider_reference.strip(),
+                ),
+            )
+            tx_row = conn.execute(
+                "SELECT * FROM payment_transactions WHERE id = ?;",
+                (cur.lastrowid,),
+            ).fetchone()
+        return {"success": True, "transaction": dict(tx_row), "reason": "ok"}
+    except sqlite3.IntegrityError:
+        return {"success": False, "reason": "duplicate_reference"}
+    except sqlite3.Error as exc:
+        print(f"[ERROR] Database failure during create_pending_payment_transaction: {exc}", file=sys.stderr)
+        return {"success": False, "reason": "database_error"}
+
+
+def mark_payment_transaction_failed(
+    user_id: int,
+    provider_reference: str,
+    provider_transaction_id: str = None,
+    db_path=None,
+) -> bool:
+    """Marks a pending payment transaction as failed; never alters succeeded transactions."""
+    if not _is_valid_user_id(user_id) or not isinstance(provider_reference, str) or not provider_reference.strip():
+        return False
+    try:
+        with get_immediate_db(db_path) as conn:
+            conn.execute(
+                """
+                UPDATE payment_transactions
+                SET status = 'failed',
+                    provider_transaction_id = COALESCE(?, provider_transaction_id)
+                WHERE provider_reference = ? AND user_id = ? AND status = 'pending';
+                """,
+                (provider_transaction_id, provider_reference.strip(), user_id),
+            )
+        return True
+    except sqlite3.Error as exc:
+        print(f"[ERROR] Database failure during mark_payment_transaction_failed: {exc}", file=sys.stderr)
+        return False
+
+
+def get_payment_transaction_by_reference(provider_reference: str, user_id: int = None, db_path=None):
+    """Retrieves a payment transaction by provider_reference, optionally scoped to user_id."""
+    if not isinstance(provider_reference, str) or not provider_reference.strip():
+        return None
+    with get_db(db_path) as conn:
+        if user_id is not None:
+            if not _is_valid_user_id(user_id):
+                return None
+            row = conn.execute(
+                "SELECT * FROM payment_transactions WHERE provider_reference = ? AND user_id = ?;",
+                (provider_reference.strip(), user_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM payment_transactions WHERE provider_reference = ?;",
+                (provider_reference.strip(),),
+            ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def verify_and_activate_subscription(
+    user_id: int,
+    provider_reference: str,
+    verified_data: dict,
+    db_path=None,
+) -> dict:
+    """
+    Atomically validates provider verification results against the pending payment_transactions
+    row (exact amount_minor and currency equality), transitions any existing active/free
+    subscription to expired, activates the paid subscription, and updates the transaction.
+    Idempotent on repeated verification of an already-succeeded transaction.
+    """
+    if not _is_valid_user_id(user_id) or not isinstance(provider_reference, str) or not provider_reference.strip():
+        return {"success": False, "reason": "invalid_arguments", "http_status": 400}
+
+    ref = provider_reference.strip()
+    try:
+        with get_immediate_db(db_path) as conn:
+            tx = conn.execute(
+                "SELECT * FROM payment_transactions WHERE provider_reference = ?;",
+                (ref,),
+            ).fetchone()
+
+            if tx is None or tx["user_id"] != user_id:
+                return {"success": False, "reason": "transaction_not_found", "http_status": 404}
+
+            if tx["status"] == "succeeded":
+                sub = None
+                if tx["subscription_id"] is not None:
+                    sub_row = conn.execute("SELECT * FROM subscriptions WHERE id = ?;", (tx["subscription_id"],)).fetchone()
+                    if sub_row is not None:
+                        sub = dict(sub_row)
+                return {
+                    "success": True,
+                    "idempotent": True,
+                    "recurring_active": bool(sub and sub.get("provider_subscription_id")),
+                    "transaction": dict(tx),
+                    "subscription": sub,
+                    "reason": "already_verified",
+                    "http_status": 200,
+                }
+
+            if tx["status"] != "pending":
+                return {
+                    "success": False,
+                    "reason": "transaction_not_pending",
+                    "status": tx["status"],
+                    "http_status": 409,
+                }
+
+            v_status = str(verified_data.get("status") or "").strip().lower()
+            v_amount = verified_data.get("amount_minor")
+            v_currency = str(verified_data.get("currency") or "").strip().upper()
+            v_tx_id = verified_data.get("provider_transaction_id")
+
+            if v_status == "failed":
+                conn.execute(
+                    """
+                    UPDATE payment_transactions
+                    SET status = 'failed',
+                        provider_transaction_id = COALESCE(?, provider_transaction_id)
+                    WHERE id = ? AND status = 'pending';
+                    """,
+                    (v_tx_id, tx["id"]),
+                )
+                return {"success": False, "reason": "payment_failed", "http_status": 402}
+
+            if v_status != "succeeded":
+                return {"success": False, "reason": "payment_pending", "http_status": 409}
+
+            if isinstance(v_amount, bool) or not isinstance(v_amount, int) or v_amount != int(tx["amount_minor"]):
+                return {"success": False, "reason": "amount_mismatch", "http_status": 400}
+
+            if v_currency != str(tx["currency"]).strip().upper():
+                return {"success": False, "reason": "currency_mismatch", "http_status": 400}
+
+            now_utc = datetime.now(timezone.utc)
+            period_start_sql = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+            days = 365 if tx["interval"] == "annual" else 30
+            period_end_sql = (now_utc + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+
+            # Transition any existing active/trialing/past_due subscription (e.g. Free) to expired
+            conn.execute(
+                """
+                UPDATE subscriptions
+                SET status = 'expired'
+                WHERE user_id = ? AND status IN ('active', 'trialing', 'past_due');
+                """,
+                (user_id,),
+            )
+
+            sub_cur = conn.execute(
+                """
+                INSERT INTO subscriptions (
+                    user_id, plan_id, plan_price_id, status, provider,
+                    provider_customer_id, provider_subscription_id, currency,
+                    current_period_start, current_period_end, cancel_at_period_end
+                ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, 0);
+                """,
+                (
+                    user_id,
+                    tx["plan_id"],
+                    tx["plan_price_id"],
+                    tx["provider"],
+                    verified_data.get("provider_customer_id"),
+                    verified_data.get("provider_subscription_id"),
+                    tx["currency"],
+                    period_start_sql,
+                    period_end_sql,
+                ),
+            )
+            new_sub_id = sub_cur.lastrowid
+
+            conn.execute(
+                """
+                UPDATE payment_transactions
+                SET status = 'succeeded',
+                    subscription_id = ?,
+                    provider_transaction_id = COALESCE(?, provider_transaction_id),
+                    verified_at = ?
+                WHERE id = ? AND status = 'pending';
+                """,
+                (new_sub_id, v_tx_id, period_start_sql, tx["id"]),
+            )
+
+            updated_tx = dict(conn.execute("SELECT * FROM payment_transactions WHERE id = ?;", (tx["id"],)).fetchone())
+            updated_sub = dict(conn.execute("SELECT * FROM subscriptions WHERE id = ?;", (new_sub_id,)).fetchone())
+
+        return {
+            "success": True,
+            "idempotent": False,
+            "recurring_active": bool(updated_sub.get("provider_subscription_id")),
+            "transaction": updated_tx,
+            "subscription": updated_sub,
+            "reason": "ok",
+            "http_status": 200,
+        }
+    except sqlite3.Error as exc:
+        print(f"[ERROR] Database failure during verify_and_activate_subscription: {exc}", file=sys.stderr)
+        return {"success": False, "reason": "database_error", "http_status": 500}
+
+
+# -------------------------------------------------------------------
 # Conversations & Messages Helpers (Phase 3A)
 # -------------------------------------------------------------------
 
